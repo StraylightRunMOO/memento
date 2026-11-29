@@ -18,9 +18,12 @@
 #define RUN_TEST(name) do { \
     printf("  %-40s ", #name); \
     fflush(stdout); \
+    int failed_before = failed; \
     test_##name(); \
-    passed++; \
-    printf("PASS\n"); \
+    if (failed == failed_before) { \
+        passed++; \
+        printf("PASS\n"); \
+    } \
 } while(0)
 
 #define ASSERT(cond) do { \
@@ -45,18 +48,82 @@ static int failed = 0;
  * Initialization Tests
  * ============================================================================ */
 
+/* Oversized requests must fail without wrapping or changing live state. */
+TEST(heap_size_overflow) {
+    memento_thread_heap_t* heap = memento_thread_heap_get();
+    unsigned char* live = (unsigned char*)memento_thread_heap_alloc(heap, 9000);
+    ASSERT_NOT_NULL(live);
+    memset(live, 0x5A, 9000);
+    volatile size_t too_big = SIZE_MAX;
+    for (size_t delta = 0; delta < 8192; delta += 17) {
+        size_t size = too_big - delta;
+        ASSERT_NULL(memento_thread_heap_alloc(heap, size));
+        ASSERT_NULL(memento_thread_heap_realloc(heap, live, 9000, size));
+    }
+    for (size_t i = 0; i < 9000; i++) ASSERT_EQ(live[i], 0x5A);
+    memento_thread_heap_free(heap, live, 9000);
+    ASSERT_EQ(memento_good_size(too_big), 0);
+    ASSERT_EQ(memento_good_size(too_big - MEMENTO_SIZED_HEADER_SIZE), 0);
+}
+
+TEST(pool_size_overflow) {
+    memento_thread_heap_t* heap = memento_thread_heap_get();
+    ASSERT_NULL(memento_pool_create(SIZE_MAX, 1, heap));
+    ASSERT_NULL(memento_pool_create(SIZE_MAX - sizeof(void*) + 2, 1, heap));
+    ASSERT_NULL(memento_pool_create(64, SIZE_MAX / 64 + 1, heap));
+}
+
+TEST(arena_size_overflow) {
+    memento_thread_heap_t* heap = memento_thread_heap_get();
+    ASSERT_NULL(memento_arena_create(SIZE_MAX, heap));
+    ASSERT_NULL(memento_arena_create_guarded(SIZE_MAX, heap));
+    ASSERT_NULL(memento_arena_create_guarded(SIZE_MAX - 4095, heap));
+    for (int guarded = 0; guarded < 2; guarded++) {
+        memento_arena_t* arena = guarded
+            ? memento_arena_create_guarded(256, heap)
+            : memento_arena_create(256, heap);
+        ASSERT_NOT_NULL(arena);
+        unsigned char* live = (unsigned char*)memento_arena_alloc(arena, 32, 1);
+        ASSERT_NOT_NULL(live);
+        memset(live, 0xA5, 32);
+        size_t used = memento_arena_used(arena);
+        size_t capacity = memento_arena_capacity(arena);
+        ASSERT_NULL(memento_arena_alloc(arena, SIZE_MAX, 1));
+        ASSERT_NULL(memento_arena_alloc(arena, SIZE_MAX - 32, 64));
+        ASSERT_NULL(memento_arena_alloc(arena, 1, (SIZE_MAX >> 1) + 1));
+        ASSERT_EQ(memento_arena_used(arena), used);
+        ASSERT_EQ(memento_arena_capacity(arena), capacity);
+        for (size_t i = 0; i < 32; i++) ASSERT_EQ(live[i], 0xA5);
+        ASSERT_NOT_NULL(memento_arena_alloc(arena, 32, 16));
+        memento_arena_destroy(arena);
+    }
+}
+
+TEST(stack_size_overflow) {
+    memento_stack_t* stack = memento_stack_create(256, NULL);
+    ASSERT_NOT_NULL(stack);
+    ASSERT_NOT_NULL(memento_stack_push(stack, 1, 1));
+    memento_stack_marker_t before = memento_stack_marker(stack);
+    ASSERT_NULL(memento_stack_push(stack, SIZE_MAX, 64));
+    ASSERT_NULL(memento_stack_push(stack, SIZE_MAX - 32, 64));
+    ASSERT_NULL(memento_stack_push(stack, 1, (SIZE_MAX >> 1) + 1));
+    ASSERT_EQ(memento_stack_marker(stack), before);
+    ASSERT_NOT_NULL(memento_stack_push(stack, 32, 16));
+    memento_stack_destroy(stack);
+}
+
 TEST(version_check) {
     /* Check version macros */
     ASSERT_EQ(MEMENTO_VERSION_MAJOR, 3);
-    ASSERT_EQ(MEMENTO_VERSION_MINOR, 0);
-    ASSERT_EQ(MEMENTO_VERSION_PATCH, 2);
+    ASSERT_EQ(MEMENTO_VERSION_MINOR, 1);
+    ASSERT_EQ(MEMENTO_VERSION_PATCH, 1);
     
     /* Check version string */
     ASSERT_NOT_NULL(memento_version_string());
-    ASSERT_EQ(strcmp(memento_version_string(), "3.0.2"), 0);
+    ASSERT_EQ(strcmp(memento_version_string(), "3.1.1"), 0);
     
     /* Check version number */
-    ASSERT_EQ(memento_version_number(), 0x030002);
+    ASSERT_EQ(memento_version_number(), 0x030101);
     
     /* Check version check function */
     ASSERT(memento_version_check(2, 0, 0));
@@ -1139,21 +1206,23 @@ TEST(span_empty_reclaim) {
     memento_thread_heap_free(heap, p, 64);
 }
 
-TEST(exact_pointer_memento_free_is_sized_only) {
-    /* An exact block whose first bytes look like the old 16-bit sized magic
-     * must not be consumed by memento_free. After the no-op, exact free still
-     * works — the heap did not take a garbage back_off. */
+TEST(sized_free_preserves_exact_neighbor) {
+    /* Exact and sized allocations may share a class/span. Freeing the sized
+     * block must leave the neighboring exact block live, even when its data
+     * happens to look like an old sized-header magic value. */
     memento_thread_heap_t* heap = memento_thread_heap_get();
-    void* p = memento_thread_heap_alloc(heap, 64);
-    ASSERT_NOT_NULL(p);
-    memset(p, 0, 64);
-    ((uint16_t*)p)[7] = 0x4D53; /* old magic slot if someone sniffed at p+0 */
-    /* Also paint the 16 bytes *before* p if they are mapped (previous block
-     * tail). memento_free looks at p-16; we only require it not to crash and
-     * not to steal p. */
-    memento_free(p);
-    memset(p, 0xAB, 64);
-    memento_thread_heap_free(heap, p, 64);
+    void* exact = memento_thread_heap_alloc(heap, 64);
+    void* sized = memento_heap_malloc(heap, 48);
+    ASSERT_NOT_NULL(exact);
+    ASSERT_NOT_NULL(sized);
+    memset(exact, 0xAB, 64);
+    ((uint16_t*)exact)[7] = 0x4D53;
+    memento_free(sized);
+    for (size_t i = 0; i < 64; i++) {
+        if (i != 14 && i != 15) ASSERT_EQ(((unsigned char*)exact)[i], 0xAB);
+    }
+    memset(exact, 0xCD, 64);
+    memento_thread_heap_free(heap, exact, 64);
 }
 
 TEST(ctl_tcache_and_mallinfo) {
@@ -1269,6 +1338,10 @@ int main(void) {
     
     /* Version */
     RUN_TEST(version_check);
+    RUN_TEST(heap_size_overflow);
+    RUN_TEST(pool_size_overflow);
+    RUN_TEST(arena_size_overflow);
+    RUN_TEST(stack_size_overflow);
     
     /* Initialization */
     RUN_TEST(init_shutdown);
@@ -1347,7 +1420,7 @@ int main(void) {
     RUN_TEST(arena_restore_returns_memory);
     RUN_TEST(calloc_zero_always);
     RUN_TEST(span_empty_reclaim);
-    RUN_TEST(exact_pointer_memento_free_is_sized_only);
+    RUN_TEST(sized_free_preserves_exact_neighbor);
     RUN_TEST(ctl_tcache_and_mallinfo);
     RUN_TEST(trim_does_not_abandon_active_span);
     RUN_TEST(release_caches_keeps_live_blocks);

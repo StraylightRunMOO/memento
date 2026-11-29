@@ -8,69 +8,69 @@ endif()
 
 # C tests
 add_executable(test_core test_core.c)
-target_include_directories(test_core PRIVATE ${CMAKE_SOURCE_DIR}/include)
+target_include_directories(test_core PRIVATE ${PROJECT_SOURCE_DIR}/include)
 target_link_libraries(test_core PRIVATE Threads::Threads)
 add_test(NAME core COMMAND test_core)
 
 add_executable(test_thread test_thread.c)
-target_include_directories(test_thread PRIVATE ${CMAKE_SOURCE_DIR}/include)
+target_include_directories(test_thread PRIVATE ${PROJECT_SOURCE_DIR}/include)
 target_link_libraries(test_thread PRIVATE Threads::Threads)
 add_test(NAME thread COMMAND test_thread)
 
 add_executable(test_sized test_sized.c)
-target_include_directories(test_sized PRIVATE ${CMAKE_SOURCE_DIR}/include)
+target_include_directories(test_sized PRIVATE ${PROJECT_SOURCE_DIR}/include)
 target_link_libraries(test_sized PRIVATE Threads::Threads)
 add_test(NAME sized COMMAND test_sized)
 
 # The MEMENTO_SIZED=1 build mode: thread-heap API carries headers
 add_executable(test_sized_mode test_sized_mode.c)
-target_include_directories(test_sized_mode PRIVATE ${CMAKE_SOURCE_DIR}/include)
+target_include_directories(test_sized_mode PRIVATE ${PROJECT_SOURCE_DIR}/include)
 target_compile_definitions(test_sized_mode PRIVATE MEMENTO_SIZED=1)
 target_link_libraries(test_sized_mode PRIVATE Threads::Threads)
 add_test(NAME sized_mode COMMAND test_sized_mode)
 
 # Instrumented proxies
 add_executable(test_proxy test_proxy.c)
-target_include_directories(test_proxy PRIVATE ${CMAKE_SOURCE_DIR}/include)
+target_include_directories(test_proxy PRIVATE ${PROJECT_SOURCE_DIR}/include)
 target_compile_definitions(test_proxy PRIVATE MEMENTO_PROXY_DEBUG=1)
 target_link_libraries(test_proxy PRIVATE Threads::Threads)
 add_test(NAME proxy COMMAND test_proxy)
 
 # Release proxies: same API, instrumentation compiled out
 add_executable(test_proxy_release test_proxy.c)
-target_include_directories(test_proxy_release PRIVATE ${CMAKE_SOURCE_DIR}/include)
+target_include_directories(test_proxy_release PRIVATE ${PROJECT_SOURCE_DIR}/include)
 target_compile_definitions(test_proxy_release PRIVATE MEMENTO_PROXY_DEBUG=0)
 target_link_libraries(test_proxy_release PRIVATE Threads::Threads)
 add_test(NAME proxy_release COMMAND test_proxy_release)
 
 # fork / thread-exit / park-adopt lifecycle
 add_executable(test_lifecycle test_lifecycle.c)
-target_include_directories(test_lifecycle PRIVATE ${CMAKE_SOURCE_DIR}/include)
+target_include_directories(test_lifecycle PRIVATE ${PROJECT_SOURCE_DIR}/include)
 target_link_libraries(test_lifecycle PRIVATE Threads::Threads)
 add_test(NAME lifecycle COMMAND test_lifecycle)
 
 # Debug mode: canaries + double-free tripwires (+ ASan poison when built with it)
 add_executable(test_debug test_debug.c)
-target_include_directories(test_debug PRIVATE ${CMAKE_SOURCE_DIR}/include)
+target_include_directories(test_debug PRIVATE ${PROJECT_SOURCE_DIR}/include)
 target_compile_definitions(test_debug PRIVATE MEMENTO_DEBUG=1)
 target_link_libraries(test_debug PRIVATE Threads::Threads)
 add_test(NAME debug COMMAND test_debug)
 
 add_executable(test_bitmap test_bitmap.c)
-target_include_directories(test_bitmap PRIVATE ${CMAKE_SOURCE_DIR}/include)
+target_include_directories(test_bitmap PRIVATE ${PROJECT_SOURCE_DIR}/include)
 target_link_libraries(test_bitmap PRIVATE Threads::Threads)
 add_test(NAME bitmap COMMAND test_bitmap)
 
 # Stats-free build: MEMENTO_STATS=0 must compile and behave
 add_executable(test_nostats test_core.c)
-target_include_directories(test_nostats PRIVATE ${CMAKE_SOURCE_DIR}/include)
+target_include_directories(test_nostats PRIVATE ${PROJECT_SOURCE_DIR}/include)
 target_compile_definitions(test_nostats PRIVATE MEMENTO_STATS=0)
 target_link_libraries(test_nostats PRIVATE Threads::Threads)
 add_test(NAME nostats COMMAND test_nostats)
 
 # C++ tests
 add_executable(test_cpp test_cpp.cpp)
-target_include_directories(test_cpp PRIVATE ${CMAKE_SOURCE_DIR}/include)
+target_include_directories(test_cpp PRIVATE ${PROJECT_SOURCE_DIR}/include)
 target_link_libraries(test_cpp PRIVATE Threads::Threads)
 set_property(TARGET test_cpp PROPERTY CXX_STANDARD 17)
 add_test(NAME cpp COMMAND test_cpp)
@@ -84,18 +84,28 @@ if(MSVC)
 endif()
 
 set_tests_properties(core thread sized sized_mode proxy proxy_release
-                     lifecycle debug bitmap cpp PROPERTIES
+                     lifecycle debug bitmap nostats cpp PROPERTIES
     TIMEOUT 120
     ENVIRONMENT "MEMENTO_TEST=1"
 )
+
+add_test(NAME cmake_consumer COMMAND ${CMAKE_COMMAND}
+    "-DMEMENTO_SOURCE_DIR=${PROJECT_SOURCE_DIR}"
+    "-DMEMENTO_TEST_BINARY_DIR=${CMAKE_CURRENT_BINARY_DIR}"
+    "-DMEMENTO_VERSION=${PROJECT_VERSION}"
+    "-DMEMENTO_GENERATOR=${CMAKE_GENERATOR}"
+    "-DMEMENTO_C_COMPILER=${CMAKE_C_COMPILER}"
+    "-DMEMENTO_CXX_COMPILER=${CMAKE_CXX_COMPILER}"
+    -P "${CMAKE_CURRENT_SOURCE_DIR}/test_cmake.cmake")
+set_tests_properties(cmake_consumer PROPERTIES TIMEOUT 120)
 
 # ---------------------------------------------------------------------------
 # malloc interposition shim: build the LD_PRELOAD library and run a plain
 # libc-malloc consumer under it (Linux/macOS only)
 # ---------------------------------------------------------------------------
 if(UNIX)
-    add_library(memento_preload SHARED ${CMAKE_SOURCE_DIR}/shim/memento_malloc.c)
-    target_include_directories(memento_preload PRIVATE ${CMAKE_SOURCE_DIR}/include)
+    add_library(memento_preload SHARED ${PROJECT_SOURCE_DIR}/shim/memento_malloc.c)
+    target_include_directories(memento_preload PRIVATE ${PROJECT_SOURCE_DIR}/include)
     target_link_libraries(memento_preload PRIVATE Threads::Threads)
 
     add_executable(shimcheck shimcheck.c)
@@ -107,11 +117,11 @@ if(UNIX)
     endif()
 
     add_test(NAME shim COMMAND ${CMAKE_COMMAND} -E env
-        "${MEMENTO_PRELOAD_VAR}" $<TARGET_FILE:shimcheck>)
+        ${MEMENTO_PRELOAD_VAR} $<TARGET_FILE:shimcheck>)
     set_tests_properties(shim PROPERTIES TIMEOUT 60)
 
     # Same, with the atexit heap dump enabled (exercises the report path)
     add_test(NAME shim_dump COMMAND ${CMAKE_COMMAND} -E env
-        "${MEMENTO_PRELOAD_VAR}" "MEMENTO_DUMP_ATEXIT=1" $<TARGET_FILE:shimcheck>)
+        ${MEMENTO_PRELOAD_VAR} "MEMENTO_DUMP_ATEXIT=1" $<TARGET_FILE:shimcheck>)
     set_tests_properties(shim_dump PROPERTIES TIMEOUT 60)
 endif()

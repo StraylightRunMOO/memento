@@ -19,9 +19,12 @@
 #define RUN_TEST(name) do { \
     std::cout << "  " << #name << "... "; \
     std::cout.flush(); \
+    int failed_before = failed; \
     test_##name(); \
-    passed++; \
-    std::cout << "PASS\n"; \
+    if (failed == failed_before) { \
+        passed++; \
+        std::cout << "PASS\n"; \
+    } \
 } while(0)
 
 #define ASSERT(cond) do { \
@@ -94,8 +97,8 @@ struct Particle {
 
 TEST(version_check) {
     /* Check C API version */
-    ASSERT_EQ(strcmp(memento_version_string(), "3.0.2"), 0);
-    ASSERT_EQ(memento_version_number(), 0x030002);
+    ASSERT_EQ(strcmp(memento_version_string(), "3.1.1"), 0);
+    ASSERT_EQ(memento_version_number(), 0x030101);
     ASSERT(memento_version_check(2, 1, 0));
     ASSERT(!memento_version_check(4, 0, 0));
 }
@@ -419,6 +422,16 @@ TEST(stack_overflow) {
     ASSERT_NOT_NULL(p2);
 }
 
+TEST(stack_capacity_overflow) {
+    bool threw = false;
+    try {
+        memento::stack<Particle> stack(SIZE_MAX / sizeof(Particle) + 2);
+    } catch (const std::bad_array_new_length&) {
+        threw = true;
+    }
+    ASSERT(threw);
+}
+
 TEST(stack_move) {
     memento::stack<Particle> stack1(4096);
     auto p = stack1.push();
@@ -733,6 +746,7 @@ int main() {
         RUN_TEST(stack_marker);
         RUN_TEST(stack_reset);
         RUN_TEST(stack_overflow);
+        RUN_TEST(stack_capacity_overflow);
         RUN_TEST(stack_move);
         
         std::cout << "\nScoped Pointer Tests:\n";

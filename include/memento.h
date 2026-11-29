@@ -1,5 +1,5 @@
 /*
- * Memento Memory Allocator Library — v3.0.3
+ * Memento Memory Allocator Library — v3.1.1
  *
  * An instrumented multi-strategy allocator for runtimes and dirty libc.
  *
@@ -66,8 +66,8 @@
 /* Version macros for compile-time checking */
 #define MEMENTO_VERSION_MAJOR 3
 #define MEMENTO_VERSION_MINOR 1
-#define MEMENTO_VERSION_PATCH 0
-#define MEMENTO_VERSION_STRING "3.1.0"
+#define MEMENTO_VERSION_PATCH 1
+#define MEMENTO_VERSION_STRING "3.1.1"
 #define MEMENTO_VERSION ((MEMENTO_VERSION_MAJOR << 16) | \
                          (MEMENTO_VERSION_MINOR << 8) | \
                          MEMENTO_VERSION_PATCH)
@@ -663,7 +663,8 @@ size_t memento_usable_size(const void* ptr);
 
 /* The class size an allocation of `size` would land in (sralloc's
  * alloc_with_size idea: sometimes the allocator can hand you more than you
- * asked for — this tells you how much). */
+ * asked for — this tells you how much). Returns 0 if size is zero or the
+ * allocation size cannot be represented, including headers/page rounding. */
 size_t memento_good_size(size_t size);
 
 /* ============================================================================
@@ -3340,6 +3341,9 @@ static void memento_heap_track_free(memento_thread_heap_t* heap, size_t block_si
  */
 
 MEMENTO_FORCE_INLINE size_t memento_page_run_pages_for(size_t total) {
+    /* SIZE_MAX is an impossible page count and keeps oversized requests out
+     * of the page-run tier, including realloc's in-place checks. */
+    if (total > SIZE_MAX - MEMENTO_LARGE_META_SIZE - 4095u) return SIZE_MAX;
     return (total + MEMENTO_LARGE_META_SIZE + 4095u) >> 12;
 }
 
@@ -3409,7 +3413,7 @@ static bool memento_page_run_free(memento_thread_heap_t* MEMENTO_RESTRICT heap,
  */
 
 MEMENTO_FORCE_INLINE size_t memento_huge_pages_for(size_t size) {
-    return (size + MEMENTO_LARGE_META_SIZE + 4095u) >> 12;
+    return memento_page_run_pages_for(size);
 }
 
 MEMENTO_FORCE_INLINE void* memento_large_cache_take(memento_thread_heap_t* MEMENTO_RESTRICT heap,
@@ -3442,6 +3446,7 @@ MEMENTO_FORCE_INLINE bool memento_large_cache_put(memento_thread_heap_t* MEMENTO
 static void* memento_huge_alloc(memento_thread_heap_t* heap, size_t size,
                                 bool* out_fresh) {
     size_t pages = memento_huge_pages_for(size);
+    if (MEMENTO_UNLIKELY(pages == SIZE_MAX)) return NULL;
     void* cached = memento_large_cache_take(heap, pages);
     if (cached) {
         memento_large_meta_t* meta =
@@ -3859,6 +3864,7 @@ void* memento_heap_calloc(memento_thread_heap_t* heap, size_t count, size_t size
     if (MEMENTO_UNLIKELY(memento_mul_overflow(count, size, &user_size))) return NULL;
     if (MEMENTO_UNLIKELY(heap == NULL)) return NULL;
     if (MEMENTO_UNLIKELY(user_size == 0)) user_size = 1; /* match heap_malloc */
+    if (MEMENTO_UNLIKELY(user_size > SIZE_MAX - MEMENTO_SIZED_HEADER_SIZE)) return NULL;
 
     /* Duplicate heap_malloc's header math so the zeroing decision sees the
      * allocation's freshness: pages fresh from the kernel (or back from a
@@ -4171,13 +4177,14 @@ size_t memento_usable_size(const void* ptr) {
 }
 
 size_t memento_good_size(size_t size) {
-    if (size == 0) return 0;
+    if (size == 0 || size > SIZE_MAX - MEMENTO_SIZED_HEADER_SIZE) return 0;
     size_t total = size + MEMENTO_SIZED_HEADER_SIZE;
     if (total <= MEMENTO_MAX_SIZE_CLASS) {
         return memento_size_class_to_size(memento_size_class_for(total))
                - MEMENTO_SIZED_HEADER_SIZE;
     }
     size_t pages = memento_page_run_pages_for(total);
+    if (pages == SIZE_MAX) return 0;
     if (pages <= MEMENTO_PAGE_RUN_CLASSES) {
         return (pages << 12) - MEMENTO_LARGE_META_SIZE - MEMENTO_SIZED_HEADER_SIZE;
     }
@@ -4389,6 +4396,7 @@ memento_pool_t* memento_pool_create(size_t object_size, size_t capacity,
     if (object_size < sizeof(void*)) {
         object_size = sizeof(void*);
     }
+    if (object_size > SIZE_MAX - (sizeof(void*) - 1)) return NULL;
     object_size = memento_align_up(object_size, sizeof(void*));
 
     memento_pool_t* pool = (memento_pool_t*)MEMENTO_MALLOC(sizeof(memento_pool_t));
@@ -4487,6 +4495,7 @@ struct memento_arena_s {
  * high-water end; they never come from the size-class spans, because you
  * cannot mprotect one page out of somebody else's span. */
 static memento_arena_block_t* memento_arena_block_guarded(size_t capacity) {
+    if (capacity > SIZE_MAX - MEMENTO_ARENA_HEADER_SIZE - 4095u) return NULL;
     size_t live = memento_align_up(MEMENTO_ARENA_HEADER_SIZE + capacity, 4096);
     if (live > SIZE_MAX - 4096) return NULL;
     size_t mapped = live + 4096; /* trailing guard page */
@@ -4529,6 +4538,7 @@ static void memento_arena_block_free(memento_arena_t* arena,
 
 static memento_arena_block_t* memento_arena_new_block(memento_arena_t* arena,
                                                        size_t capacity) {
+    if (capacity > SIZE_MAX - MEMENTO_ARENA_HEADER_SIZE) return NULL;
     if (arena->guarded) {
         return memento_arena_block_guarded(capacity);
     }
@@ -4606,11 +4616,15 @@ void* memento_arena_alloc(memento_arena_t* arena, size_t size, size_t alignment)
     }
 
     uintptr_t current = (uintptr_t)arena->top;
-    uintptr_t aligned = (current + alignment - 1) & ~(uintptr_t)(alignment - 1);
+    if (current > UINTPTR_MAX - (alignment - 1)) return NULL;
+    uintptr_t aligned = memento_align_up(current, alignment);
     size_t padding = (size_t)(aligned - current);
+    size_t remaining = arena->capacity - arena->used;
 
-    if (arena->used + padding + size > arena->capacity) {
-        size_t need = size + alignment + MEMENTO_ARENA_HEADER_SIZE;
+    if (padding > remaining || size > remaining - padding) {
+        if (size > SIZE_MAX - (alignment - 1)) return NULL;
+        size_t need = size + alignment - 1;
+        if (need > SIZE_MAX - MEMENTO_ARENA_HEADER_SIZE) return NULL;
         /* Grow geometrically from the CURRENT block — anchoring to the
          * single allocation's need would mint one same-sized block per
          * allocation and turn a run of N appends into N blocks. */
@@ -4626,11 +4640,6 @@ void* memento_arena_alloc(memento_arena_t* arena, size_t size, size_t alignment)
             }
             new_capacity *= 2;
         }
-        /* Ensure room for aligned size alone */
-        if (new_capacity < size + alignment) {
-            new_capacity = size + alignment;
-        }
-
         memento_arena_block_t* block = memento_arena_new_block(arena, new_capacity);
         if (!block) return NULL;
 
@@ -4796,13 +4805,14 @@ void* memento_stack_push(memento_stack_t* stack, size_t size, size_t alignment) 
     /* Align absolute address, not just the offset — buffer base may be
      * only malloc-aligned (~16B on most platforms). */
     uintptr_t base = (uintptr_t)stack->buffer;
-    uintptr_t addr = memento_align_up(base + stack->top, alignment);
-    size_t end = (size_t)(addr - base) + size;
-    if (end > stack->capacity || end < stack->top) {
-        return NULL;
-    }
+    uintptr_t current = base + stack->top;
+    if (current > UINTPTR_MAX - (alignment - 1)) return NULL;
+    uintptr_t addr = memento_align_up(current, alignment);
+    size_t padding = (size_t)(addr - current);
+    size_t remaining = stack->capacity - stack->top;
+    if (padding > remaining || size > remaining - padding) return NULL;
 
-    stack->top = end;
+    stack->top += padding + size;
 #if MEMENTO_DEBUG
     stack->last_push = (void*)addr;
 #endif

@@ -185,6 +185,21 @@ TEST(realloc_in_place_hysteresis) {
     memento_free(q);
 }
 
+TEST(size_overflow) {
+    volatile size_t too_big = SIZE_MAX;
+    unsigned char* live = (unsigned char*)memento_malloc(9000);
+    ASSERT_NOT_NULL(live);
+    memset(live, 0x5A, 9000);
+    for (size_t delta = 0; delta < 8192; delta += 17) {
+        size_t size = too_big - delta;
+        ASSERT_NULL(memento_malloc(size));
+        ASSERT_NULL(memento_calloc(1, size));
+        ASSERT_NULL(memento_realloc(live, size));
+    }
+    for (size_t i = 0; i < 9000; i++) ASSERT_EQ(live[i], 0x5A);
+    memento_free(live);
+}
+
 TEST(aligned_variants) {
     size_t aligns[] = {16, 32, 64, 128, 256, 512, 4096};
     for (int i = 0; i < 7; i++) {
@@ -437,6 +452,7 @@ int main(void) {
     RUN_TEST(calloc_zeroes);
     RUN_TEST(realloc_chains);
     RUN_TEST(realloc_in_place_hysteresis);
+    RUN_TEST(size_overflow);
     RUN_TEST(aligned_variants);
     RUN_TEST(usable_size_monotonic);
     RUN_TEST(good_size_matches_usable);

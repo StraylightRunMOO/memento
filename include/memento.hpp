@@ -440,7 +440,7 @@ class stack {
 public:
     explicit stack(size_t capacity, heap* h = nullptr)
         : heap_(h ? h->handle() : memento_thread_heap_get())
-        , handle_(memento_stack_create(capacity * sizeof(T), heap_)) {
+        , handle_(memento_stack_create(capacity_bytes(capacity), heap_)) {
         if (!handle_) {
             throw std::bad_alloc();
         }
@@ -516,6 +516,13 @@ public:
     memento_stack_t* handle() const { return handle_; }
 
 private:
+    static size_t capacity_bytes(size_t capacity) {
+        if (capacity > std::numeric_limits<size_t>::max() / sizeof(T)) {
+            throw std::bad_array_new_length();
+        }
+        return capacity * sizeof(T);
+    }
+
     memento_thread_heap_t* heap_;
     memento_stack_t* handle_;
 };

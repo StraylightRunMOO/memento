@@ -32,6 +32,10 @@ int main(void) {
 
 MIT licensed. C11, C++17 wrapper included, Linux/macOS/Windows.
 
+Current version: **3.1.1**. This patch rejects size overflow in heap, calloc,
+pool, arena, and stack requests, checks C++ stack capacity multiplication,
+and repairs CMake package installation and subdirectory consumption.
+
 ---
 
 ## What's in the box
@@ -76,8 +80,8 @@ general-purpose "replace malloc" work — sized. Pick a mode and stay in it:
 `memento_free` is sized-only. Exact pointers go through
 `memento_thread_heap_free(heap, ptr, size)` or
 `memento_thread_heap_free_owned(ptr, size)`. Passing an exact pointer to
-`memento_free` is not mixed-mode cleverness — it is a no-op in release
-(the block leaks) and a debug failure.
+`memento_free` violates the API contract and can corrupt the heap; it is
+not guaranteed to be detected.
 
 `malloc(0)` returns a unique, freeable pointer in both modes, because real
 code depends on that and the standard allows it.
@@ -325,12 +329,34 @@ h.destroy(obj);
 C++20 concepts constrain the allocator when available; C++17 works fine
 without. The wrapper needs the v3 header (`#error`s otherwise).
 
+## CMake integration
+
+Build and run the tests with:
+
+```sh
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j
+ctest --test-dir build --output-on-failure
+cmake --install build --prefix /your/install/prefix
+```
+
+Installed consumers can use `find_package(memento 3.1.1 CONFIG REQUIRED)`
+with `CMAKE_PREFIX_PATH` pointing to that prefix, then link
+`memento::memento`. The same target is available after
+`add_subdirectory(path/to/memento)`. It propagates the include path,
+thread dependency, and C11/C++17 language requirements. Disable bundled
+tests and examples with `-DBUILD_TESTING=OFF -DBUILD_EXAMPLES=OFF` when
+embedding the library.
+
 ## Testing
 
-Twelve ctest suites: core API, threads, sized mode, exact mode, proxies
+Fourteen ctest suites: core API, threads, sized mode, exact mode, proxies
 (debug and release builds — they differ), lifecycle (fork, thread churn),
 debug enforcement, `MEMENTO_STATS=0`, C++ wrapper, the shim, and the
-USR1 dump path. ASan+UBSan clean. Union line coverage is 83% on
+USR1 dump path, and CMake package/subdirectory consumers. Overflow
+regressions cover allocation failure without damaging live blocks. ASan+UBSan
+pass for the non-interposition suites; the shim runs separately in ordinary
+Debug/Release builds. Union line coverage is 83% on
 `memento.h` and 89% across the library, reproducible with
 `tools/coverage.py`. The number we're proudest of is that the proxy tests
 run against the *release* build — the bug class where release-only

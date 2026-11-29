@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.14)
-project(memento VERSION 3.0.3
+project(memento VERSION 3.1.1
     DESCRIPTION "High-performance non-locking memory allocator"
     LANGUAGES C CXX)
 
@@ -20,10 +20,12 @@ find_package(Threads REQUIRED)
 # Main library target (header-only)
 add_library(memento INTERFACE)
 target_include_directories(memento INTERFACE
-    $<BUILD_INTERFACE:${CMAKE_SOURCE_DIR}/include>
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
     $<INSTALL_INTERFACE:include>
 )
 target_link_libraries(memento INTERFACE Threads::Threads)
+target_compile_features(memento INTERFACE c_std_11 cxx_std_17)
+add_library(memento::memento ALIAS memento)
 
 # Testing
 if(BUILD_TESTING)
@@ -60,14 +62,20 @@ install(EXPORT memento-targets
 )
 
 include(CMakePackageConfigHelpers)
+configure_package_config_file(
+    "${CMAKE_CURRENT_SOURCE_DIR}/cmake/memento-config.cmake.in"
+    "${CMAKE_CURRENT_BINARY_DIR}/memento-config.cmake"
+    INSTALL_DESTINATION lib/cmake/memento
+)
 write_basic_package_version_file(
-    "${CMAKE_BINARY_DIR}/memento-config-version.cmake"
+    "${CMAKE_CURRENT_BINARY_DIR}/memento-config-version.cmake"
     VERSION ${PROJECT_VERSION}
     COMPATIBILITY SameMajorVersion
 )
 
 install(FILES
-    "${CMAKE_BINARY_DIR}/memento-config-version.cmake"
+    "${CMAKE_CURRENT_BINARY_DIR}/memento-config.cmake"
+    "${CMAKE_CURRENT_BINARY_DIR}/memento-config-version.cmake"
     DESTINATION lib/cmake/memento
 )
 

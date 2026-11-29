@@ -15,6 +15,7 @@ Makefile
 compile_commands.json
 *.cmake
 !CMakeLists.txt
+!/tests/test_cmake.cmake
 
 # Compiled objects / libraries / binaries
 *.o
@@ -96,4 +97,3 @@ bench/shims/
 bench/results/*.raw
 bench/results/raw/
 bench/results/external.allocs
-)
