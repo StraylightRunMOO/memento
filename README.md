@@ -30,7 +30,9 @@ int main(void) {
 }
 ```
 
-MIT licensed. C11, C++17 wrapper included, Linux/macOS/Windows.
+MIT licensed. C11, C++17 wrapper included, Linux/macOS/Windows, and
+Wasm/Emscripten (`MEMENTO_PLATFORM_WASM`: malloc-backed spans, no virtual
+reserve, no `mprotect` guard pages, no `fork`).
 
 Current version: **3.1.1**. This patch rejects size overflow in heap, calloc,
 pool, arena, and stack requests, checks C++ stack capacity multiplication,
@@ -350,11 +352,11 @@ embedding the library.
 
 ## Testing
 
-Fourteen ctest suites: core API, threads, sized mode, exact mode, proxies
+Fifteen ctest suites: core API, threads, sized mode, exact mode, proxies
 (debug and release builds — they differ), lifecycle (fork, thread churn),
-debug enforcement, `MEMENTO_STATS=0`, C++ wrapper, the shim, and the
-USR1 dump path, and CMake package/subdirectory consumers. Overflow
-regressions cover allocation failure without damaging live blocks. ASan+UBSan
+debug enforcement, `MEMENTO_STATS=0`, C++ wrapper, the shim, the
+USR1 dump path, Wasm smoke test, and CMake package/subdirectory consumers.
+Overflow regressions cover allocation failure without damaging live blocks. ASan+UBSan
 pass for the non-interposition suites; the shim runs separately in ordinary
 Debug/Release builds. Union line coverage is 83% on
 `memento.h` and 89% across the library, reproducible with
