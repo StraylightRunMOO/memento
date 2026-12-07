@@ -1,3 +1,8 @@
+#include <stddef.h>
+
+static int test_discard_fail;
+static int test_discard(const void* ptr, size_t len);
+#define MEMENTO_TEST_DISCARD(ptr, len) test_discard((ptr), (len))
 #define MEMENTO_SPAN_CACHE_MAX 2
 #define MEMENTO_SPAN_PREFETCH 2
 #define MEMENTO_GLOBAL_PAGE_CACHE 8
@@ -6,6 +11,12 @@
 
 #include <stdio.h>
 #include <string.h>
+
+static int test_discard(const void* ptr, size_t len) {
+    (void)ptr;
+    (void)len;
+    return !test_discard_fail;
+}
 
 #define TEST(name) static void test_##name(void)
 #define RUN_TEST(name) do { \
@@ -279,6 +290,32 @@ TEST(span_reuse_calloc_zeroing) {
     test_cleanup(&old_heap);
 }
 
+TEST(discard_failure_preserves_calloc_zeroing) {
+    memento_thread_heap_t heap = {0};
+    unsigned char* p = memento_heap_malloc(&heap, 256);
+    ASSERT_NOT_NULL(p);
+    memset(p, 0xa5, 256);
+    memento_span_t* span = memento_span_of(p);
+    size_t sc = memento_size_class_for(256 + MEMENTO_SIZED_HEADER_SIZE);
+    memento_heap_mfree(&heap, p);
+    heap.span_partial[sc] = NULL;
+    memento_thread_heap_flush(&heap);
+    ASSERT(span->reclaimed == 1);
+
+    test_discard_fail = 1;
+    memento_span_purge_stale(&heap, ~(uint64_t)0);
+    ASSERT(span->reclaimed == 1);
+    unsigned char* q = memento_heap_calloc(&heap, 1, 256);
+    ASSERT_NOT_NULL(q);
+    ASSERT(memento_span_of(q) == span);
+    for (unsigned i = 0; i < 256; i++) ASSERT(q[i] == 0);
+    memento_heap_mfree(&heap, q);
+    heap.span_partial[sc] = NULL;
+    memento_thread_heap_flush(&heap);
+    test_discard_fail = 0;
+    test_cleanup(&heap);
+}
+
 TEST(global_cache_full_fallback) {
     memento_thread_heap_t old_heap = {0};
     memento_thread_heap_t heap = {0};
@@ -331,6 +368,7 @@ int main(void) {
     RUN_TEST(flush_idempotence);
     RUN_TEST(span_reuse_different_class);
     RUN_TEST(span_reuse_calloc_zeroing);
+    RUN_TEST(discard_failure_preserves_calloc_zeroing);
     RUN_TEST(global_cache_full_fallback);
     RUN_TEST(foreign_free_then_flush);
     printf("=== Results ===\n  Passed: %d\n  Failed: %d\n", passed, failed);

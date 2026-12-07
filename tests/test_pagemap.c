@@ -28,10 +28,25 @@ int main(void) {
     memento_thread_heap_t heap = {0};
     fail_metadata = 1;
     ASSERT(memento_thread_heap_alloc(&heap, 128) == NULL);
+    memento_span_t* span = heap.span_list;
+    memento_span_t* partial = heap.span_partial[memento_size_class_for(128)];
+    ASSERT(span != NULL);
+    ASSERT(span == partial);
+    ASSERT(heap.stats.span_count == 1);
+    ASSERT(memento_pagemap_lookup(memento_span_page_at(span, 1)) == NULL);
+    for (unsigned i = 0; i < 3; i++) {
+        ASSERT(memento_thread_heap_alloc(&heap, 128) == NULL);
+        ASSERT(heap.span_list == span);
+        ASSERT(heap.span_partial[memento_size_class_for(128)] == partial);
+        ASSERT(heap.stats.span_count == 1);
+    }
 
     fail_metadata = 0;
     void* p = memento_thread_heap_alloc(&heap, 128);
     ASSERT(p != NULL);
+    ASSERT(memento_span_of(p) == span);
+    ASSERT(heap.span_list == span);
+    ASSERT(heap.stats.span_count == 1);
     ASSERT(memento_pagemap_lookup(p) == memento_page_of(p));
     memento_thread_heap_free(&heap, p, 128);
     memento_thread_heap_flush(&heap);

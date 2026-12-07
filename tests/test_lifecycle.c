@@ -14,6 +14,8 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 
+static void memento_test_atfork_prepare(void);
+#define MEMENTO_ATFORK_PREPARE_HOOK() memento_test_atfork_prepare()
 #define MEMENTO_IMPLEMENTATION
 #include "memento.h"
 
@@ -115,9 +117,17 @@ TEST(fork_with_live_heaps) {
 typedef struct {
     _Atomic int locked;
     _Atomic int release;
-    _Atomic int started;
+    _Atomic int prepared;
     int status;
 } fork_lock_test_t;
+
+static fork_lock_test_t* atfork_test;
+
+static void memento_test_atfork_prepare(void) {
+    if (atfork_test) {
+        atomic_store_explicit(&atfork_test->prepared, 1, memory_order_release);
+    }
+}
 
 static void* pagemap_lock_worker(void* arg) {
     fork_lock_test_t* test = arg;
@@ -130,9 +140,16 @@ static void* pagemap_lock_worker(void* arg) {
 
 static void* fork_with_locks_worker(void* arg) {
     fork_lock_test_t* test = arg;
-    atomic_store_explicit(&test->started, 1, memory_order_release);
     pid_t pid = fork();
     if (pid == 0) {
+        MEMENTO_REGISTRY_LOCK();
+        MEMENTO_REGISTRY_UNLOCK();
+        MEMENTO_GPAGE_LOCK();
+        MEMENTO_GPAGE_UNLOCK();
+        MEMENTO_VA_LOCK();
+        MEMENTO_VA_UNLOCK();
+        MEMENTO_PM_LOCK();
+        MEMENTO_PM_UNLOCK();
         void* p = memento_malloc(64);
         if (p) memento_free(p);
         _exit(p ? 0 : 1);
@@ -150,17 +167,19 @@ TEST(fork_reinitializes_all_allocator_locks) {
     memset(&test, 0, sizeof(test));
     atomic_init(&test.locked, 0);
     atomic_init(&test.release, 0);
-    atomic_init(&test.started, 0);
+    atomic_init(&test.prepared, 0);
+    atfork_test = &test;
 
     pthread_t lock_thread;
     pthread_t fork_thread;
     ASSERT_EQ(pthread_create(&lock_thread, NULL, pagemap_lock_worker, &test), 0);
     while (!atomic_load_explicit(&test.locked, memory_order_acquire)) {}
     ASSERT_EQ(pthread_create(&fork_thread, NULL, fork_with_locks_worker, &test), 0);
-    while (!atomic_load_explicit(&test.started, memory_order_acquire)) {}
+    while (!atomic_load_explicit(&test.prepared, memory_order_acquire)) {}
     atomic_store_explicit(&test.release, 1, memory_order_release);
     pthread_join(lock_thread, NULL);
     pthread_join(fork_thread, NULL);
+    atfork_test = NULL;
     ASSERT(WIFEXITED(test.status));
     ASSERT_EQ(WEXITSTATUS(test.status), 0);
 }
@@ -246,6 +265,8 @@ TEST(free_and_realloc_after_owner_exit) {
 typedef struct {
     _Atomic int ready;
     _Atomic int release;
+    _Atomic int flushed;
+    _Atomic int allow_exit;
     memento_thread_heap_t* heap;
     memento_span_t* span;
 } trim_test_t;
@@ -261,6 +282,8 @@ static void* trim_owner_worker(void* arg) {
     atomic_store_explicit(&test->ready, 1, memory_order_release);
     while (!atomic_load_explicit(&test->release, memory_order_acquire)) {}
     memento_thread_heap_flush(test->heap);
+    atomic_store_explicit(&test->flushed, 1, memory_order_release);
+    while (!atomic_load_explicit(&test->allow_exit, memory_order_acquire)) {}
     return NULL;
 }
 
@@ -269,6 +292,8 @@ TEST(trim_defers_active_heap_purge) {
     memset(&test, 0, sizeof(test));
     atomic_init(&test.ready, 0);
     atomic_init(&test.release, 0);
+    atomic_init(&test.flushed, 0);
+    atomic_init(&test.allow_exit, 0);
     pthread_t t;
     ASSERT_EQ(pthread_create(&t, NULL, trim_owner_worker, &test), 0);
     while (!atomic_load_explicit(&test.ready, memory_order_acquire)) {}
@@ -277,8 +302,10 @@ TEST(trim_defers_active_heap_purge) {
     memento_malloc_trim();
     ASSERT_EQ(test.span->reclaimed, 1);
     atomic_store_explicit(&test.release, 1, memory_order_release);
-    pthread_join(t, NULL);
+    while (!atomic_load_explicit(&test.flushed, memory_order_acquire)) {}
     ASSERT_EQ(test.span->reclaimed, 2);
+    atomic_store_explicit(&test.allow_exit, 1, memory_order_release);
+    pthread_join(t, NULL);
 }
 
 /* ============================================================================
