@@ -9,11 +9,14 @@
 
 #define TEST(name) static void test_##name(void)
 #define RUN_TEST(name) do { \
+    int failures_before = failed; \
     printf("  %-40s ", #name); \
     fflush(stdout); \
     test_##name(); \
-    passed++; \
-    printf("PASS\n"); \
+    if (failed == failures_before) { \
+        passed++; \
+        printf("PASS\n"); \
+    } \
 } while (0)
 #define ASSERT(cond) do { \
     if (!(cond)) { \
@@ -24,6 +27,7 @@
     } \
 } while (0)
 #define ASSERT_NOT_NULL(p) ASSERT((p) != NULL)
+#define ASSERT_EQ(a, b) ASSERT((a) == (b))
 
 static int passed;
 static int failed;
@@ -51,35 +55,55 @@ static void test_fill_local_cache(memento_thread_heap_t* heap) {
     }
 }
 
+static int test_next_list_cyclic(memento_span_t* head) {
+    memento_span_t* slow = head;
+    memento_span_t* fast = head;
+    while (fast && fast->next) {
+        slow = slow->next;
+        fast = fast->next->next;
+        if (slow == fast) return 1;
+    }
+    return 0;
+}
+
+static int test_free_list_cyclic(memento_span_t* head) {
+    memento_span_t* slow = head;
+    memento_span_t* fast = head;
+    while (fast && fast->free_next) {
+        slow = slow->free_next;
+        fast = fast->free_next->free_next;
+        if (slow == fast) return 1;
+    }
+    return 0;
+}
+
 static int test_heap_valid(const memento_thread_heap_t* heap) {
     size_t count = 0;
     uint32_t free_count = 0;
+    if (test_next_list_cyclic(heap->span_list) || test_free_list_cyclic(heap->span_free)) {
+        return 0;
+    }
     for (memento_span_t* s = heap->span_list; s; s = s->next) {
-        if (s->owner != heap || ++count > 256) return 0;
-        for (memento_span_t* other = s->next; other; other = other->next) {
-            if (other == s) return 0;
-        }
+        if (s->owner != heap) return 0;
+        count++;
     }
     if (count != heap->stats.span_count) return 0;
     for (memento_span_t* s = heap->span_free; s; s = s->free_next) {
         memento_span_t* listed = heap->span_list;
-        if (s->owner != heap || ++free_count > 256) return 0;
+        if (s->owner != heap) return 0;
+        free_count++;
         while (listed && listed != s) listed = listed->next;
         if (!listed) return 0;
-        for (memento_span_t* other = s->free_next; other; other = other->free_next) {
-            if (other == s) return 0;
-        }
     }
     return free_count == heap->span_free_count;
 }
 
 static int test_global_valid(void) {
     uint32_t count = 0;
+    if (test_free_list_cyclic(memento_gspan_head)) return 0;
     for (memento_span_t* s = memento_gspan_head; s; s = s->free_next) {
-        if (s->owner != NULL || s->next != NULL || ++count > 256) return 0;
-        for (memento_span_t* other = s->free_next; other; other = other->free_next) {
-            if (other == s) return 0;
-        }
+        if (s->owner != NULL || s->next != NULL) return 0;
+        count++;
     }
     return count == memento_gspan_count;
 }
@@ -87,6 +111,48 @@ static int test_global_valid(void) {
 static void test_cleanup(memento_thread_heap_t* heap) {
     memento_heap_release_caches(heap);
     memento_malloc_trim();
+}
+
+TEST(validators_detect_cycles) {
+    memento_span_t a = {0};
+    memento_span_t b = {0};
+    a.next = &b;
+    b.next = &a;
+    ASSERT(test_next_list_cyclic(&a));
+    a.free_next = &b;
+    b.free_next = &a;
+    ASSERT(test_free_list_cyclic(&a));
+}
+
+TEST(public_api_flush_and_class_reuse) {
+    memento_thread_heap_t heap = {0};
+    unsigned char* live = memento_thread_heap_alloc(&heap, 128);
+    ASSERT_NOT_NULL(live);
+    for (unsigned i = 0; i < 128; i++) live[i] = (unsigned char)(i ^ 0x5a);
+    memento_thread_heap_flush(&heap);
+    for (unsigned i = 0; i < 128; i++) ASSERT_EQ(live[i], (unsigned char)(i ^ 0x5a));
+
+    memento_thread_heap_free(&heap, live, 128);
+    heap.span_partial[memento_size_class_for(128)] = NULL;
+    memento_thread_heap_flush(&heap);
+
+    void* blocks[32];
+    for (unsigned i = 0; i < 32; i++) {
+        blocks[i] = memento_thread_heap_alloc(&heap, 512);
+        ASSERT_NOT_NULL(blocks[i]);
+        memset(blocks[i], (int)i + 1, 512);
+    }
+    memento_thread_heap_flush(&heap);
+    for (unsigned i = 0; i < 32; i++) {
+        ASSERT(((unsigned char*)blocks[i])[0] == (unsigned char)i + 1);
+        ASSERT(((unsigned char*)blocks[i])[511] == (unsigned char)i + 1);
+        memento_thread_heap_free(&heap, blocks[i], 512);
+    }
+    heap.span_partial[memento_size_class_for(512)] = NULL;
+    memento_thread_heap_flush(&heap);
+    memento_thread_heap_flush(&heap);
+    ASSERT(test_heap_valid(&heap));
+    test_cleanup(&heap);
 }
 
 TEST(flush_reclaims_multiple_spans) {
@@ -256,6 +322,8 @@ TEST(foreign_free_then_flush) {
 
 int main(void) {
     printf("=== Memento Span Lifecycle Test Suite ===\n");
+    RUN_TEST(validators_detect_cycles);
+    RUN_TEST(public_api_flush_and_class_reuse);
     RUN_TEST(flush_reclaims_multiple_spans);
     RUN_TEST(flush_preserves_live_spans);
     RUN_TEST(flush_preserves_partial_span);

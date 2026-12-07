@@ -66,6 +66,11 @@ target_include_directories(test_span PRIVATE ${PROJECT_SOURCE_DIR}/include)
 target_link_libraries(test_span PRIVATE Threads::Threads)
 add_test(NAME span COMMAND test_span)
 
+add_executable(test_pagemap test_pagemap.c)
+target_include_directories(test_pagemap PRIVATE ${PROJECT_SOURCE_DIR}/include)
+target_link_libraries(test_pagemap PRIVATE Threads::Threads)
+add_test(NAME pagemap COMMAND test_pagemap)
+
 # Stats-free build: MEMENTO_STATS=0 must compile and behave
 add_executable(test_nostats test_core.c)
 target_include_directories(test_nostats PRIVATE ${PROJECT_SOURCE_DIR}/include)
@@ -89,13 +94,13 @@ add_test(NAME cpp COMMAND test_cpp)
 # MSVC: silence CRT secure warnings
 if(MSVC)
     foreach(t test_core test_thread test_sized test_sized_mode test_nostats test_proxy
-               test_proxy_release test_lifecycle test_debug test_bitmap test_span test_wasm_smoke test_cpp)
+               test_proxy_release test_lifecycle test_debug test_bitmap test_span test_pagemap test_wasm_smoke test_cpp)
         target_compile_definitions(${t} PRIVATE _CRT_SECURE_NO_WARNINGS)
     endforeach()
 endif()
 
 set_tests_properties(core thread sized sized_mode proxy proxy_release
-                     lifecycle debug bitmap span nostats wasm_smoke cpp PROPERTIES
+                     lifecycle debug bitmap span pagemap nostats wasm_smoke cpp PROPERTIES
     TIMEOUT 120
     ENVIRONMENT "MEMENTO_TEST=1"
 )

@@ -216,6 +216,10 @@ TEST(aligned_variants) {
             memento_free(p);
         }
     }
+#if SIZE_MAX > UINT32_MAX
+    ASSERT_NULL(memento_heap_aligned_alloc(memento_thread_heap_get(),
+                                           (size_t)1 << 32, 16));
+#endif
     /* musl SIMD case from the README: 64-byte aligned, page-ish buffers */
     void* simd = memento_aligned_alloc(64, 2048);
     ASSERT_NOT_NULL(simd);
@@ -236,6 +240,19 @@ TEST(aligned_large_free_updates_stats) {
 #if MEMENTO_STATS
     ASSERT_EQ(after.bytes_live, before.bytes_live);
 #endif
+}
+
+TEST(aligned_large_realloc_local) {
+    memento_thread_heap_t* heap = memento_thread_heap_get();
+    unsigned char* p = memento_heap_aligned_alloc(heap, 256, 300 * 1024);
+    ASSERT_NOT_NULL(p);
+    for (size_t i = 0; i < 300 * 1024; i++) p[i] = (unsigned char)i;
+    p = memento_heap_realloc(heap, p, 400 * 1024);
+    ASSERT_NOT_NULL(p);
+    for (size_t i = 0; i < 300 * 1024; i++) {
+        ASSERT_EQ(p[i], (unsigned char)i);
+    }
+    memento_heap_mfree(heap, p);
 }
 
 TEST(usable_size_monotonic) {
@@ -279,6 +296,7 @@ TEST(good_size_matches_usable) {
 typedef struct {
     void* ptrs[256];
     int count;
+    size_t new_size;
     _Atomic int go;
 } handoff_t;
 
@@ -356,7 +374,7 @@ static void* foreign_realloc_worker(void* arg) {
     while (!atomic_load_explicit(&h->go, memory_order_acquire)) {}
     /* Realloc a block owned by MAIN's heap from here: the header names the
      * owner, so this takes the alloc-here/copy/foreign-free path. */
-    void* np = memento_realloc(h->ptrs[0], 5000);
+    void* np = memento_realloc(h->ptrs[0], h->new_size);
     if (np) {
         /* Contents must survive the trip. */
         for (int i = 0; i < 100; i++) {
@@ -377,6 +395,7 @@ TEST(cross_thread_realloc_copy_path) {
     ASSERT_NOT_NULL(h.ptrs[0]);
     memset(h.ptrs[0], 0xAB, 100);
     h.ptrs[1] = h.ptrs[0]; /* worker clears this on content mismatch */
+    h.new_size = 5000;
 
     pthread_t t;
     ASSERT_EQ(pthread_create(&t, NULL, foreign_realloc_worker, &h), 0);
@@ -398,6 +417,27 @@ TEST(cross_thread_realloc_copy_path) {
     ASSERT_GE(after.foreign_free_count, before.foreign_free_count + 1);
 #endif
 
+    memento_free(h.ptrs[0]);
+}
+
+TEST(cross_thread_realloc_aligned_large) {
+    handoff_t h;
+    memset(&h, 0, sizeof(h));
+    atomic_init(&h.go, 0);
+    h.ptrs[0] = memento_aligned_alloc(256, 300 * 1024);
+    ASSERT_NOT_NULL(h.ptrs[0]);
+    memset(h.ptrs[0], 0xAB, 300 * 1024);
+    h.ptrs[1] = h.ptrs[0];
+    h.new_size = 400 * 1024;
+
+    pthread_t t;
+    ASSERT_EQ(pthread_create(&t, NULL, foreign_realloc_worker, &h), 0);
+    atomic_store_explicit(&h.go, 1, memory_order_release);
+    pthread_join(t, NULL);
+
+    ASSERT_NOT_NULL(h.ptrs[1]);
+    ASSERT_NOT_NULL(h.ptrs[0]);
+    ASSERT_GE(memento_usable_size(h.ptrs[0]), 400 * 1024);
     memento_free(h.ptrs[0]);
 }
 
@@ -473,12 +513,14 @@ int main(void) {
     RUN_TEST(size_overflow);
     RUN_TEST(aligned_variants);
     RUN_TEST(aligned_large_free_updates_stats);
+    RUN_TEST(aligned_large_realloc_local);
     RUN_TEST(usable_size_monotonic);
     RUN_TEST(good_size_matches_usable);
 #if !defined(_WIN32)
     RUN_TEST(cross_thread_free_without_size);
     RUN_TEST(cross_thread_free_large);
     RUN_TEST(cross_thread_realloc_copy_path);
+    RUN_TEST(cross_thread_realloc_aligned_large);
     RUN_TEST(report_shows_foreign_pending);
 #endif
 

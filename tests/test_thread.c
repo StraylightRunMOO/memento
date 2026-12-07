@@ -667,7 +667,11 @@ TEST(global_span_concurrent_handoff) {
     memento_test_thread_t thread;
     handoff_args_t args;
     memento_span_t* adopted;
+    void* blocks[2] = {NULL, NULL};
+    size_t block_size = memento_size_class_to_size(0);
 
+    memento_atomic_ptr_store_relaxed(&handoff_published, NULL);
+    memento_atomic_ptr_store_relaxed(&handoff_release, NULL);
     memento_malloc_trim();
     for (unsigned i = 0; i < MEMENTO_SPAN_CACHE_MAX; i++) {
         ASSERT_NOT_NULL(test_span_attach(&old_heap, -1, 1));
@@ -682,10 +686,26 @@ TEST(global_span_concurrent_handoff) {
         if (rc != 0) handoff_active = 0;
         ASSERT(rc == 0);
     }
-    while (memento_atomic_ptr_load_relaxed(&handoff_published) == NULL) {
+    int signaled = 0;
+    for (unsigned i = 0; i < 100000; i++) {
+        if (memento_atomic_ptr_load_relaxed(&handoff_published) != NULL) {
+            signaled = 1;
+            break;
+        }
         memento_test_sleep_us(100);
     }
+    if (!signaled) {
+        memento_atomic_ptr_store_relaxed(&handoff_release, &handoff_release);
+        memento_test_thread_join(thread, NULL);
+        handoff_active = 0;
+        ASSERT(signaled);
+    }
+
     adopted = memento_span_for_class(&new_heap, 0);
+    for (unsigned i = 0; i < 2; i++) {
+        blocks[i] = memento_thread_heap_alloc(&new_heap, block_size);
+        if (blocks[i]) memset(blocks[i], 0x11 * (i + 1), block_size);
+    }
     memento_atomic_ptr_store_relaxed(&handoff_release, &handoff_release);
     memento_test_thread_join(thread, NULL);
     handoff_active = 0;
@@ -695,6 +715,18 @@ TEST(global_span_concurrent_handoff) {
     ASSERT(new_heap.span_list == adopted);
     ASSERT(old_heap.span_list != adopted);
     ASSERT(memento_gspan_head != adopted);
+    for (unsigned i = 0; i < 2; i++) {
+        ASSERT_NOT_NULL(blocks[i]);
+        ASSERT(memento_span_of(blocks[i]) == adopted);
+        ASSERT(((unsigned char*)blocks[i])[0] == 0x11 * (i + 1));
+        ASSERT(((unsigned char*)blocks[i])[block_size - 1] == 0x11 * (i + 1));
+        memento_thread_heap_free(&new_heap, blocks[i], block_size);
+    }
+    memento_thread_heap_flush(&new_heap);
+    blocks[0] = memento_thread_heap_alloc(&new_heap, block_size);
+    ASSERT_NOT_NULL(blocks[0]);
+    memento_thread_heap_free(&new_heap, blocks[0], block_size);
+    memento_thread_heap_flush(&new_heap);
 
     memento_heap_release_caches(&new_heap);
     memento_heap_release_caches(&old_heap);

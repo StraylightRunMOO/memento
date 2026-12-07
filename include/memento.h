@@ -90,6 +90,7 @@
  * (memento.hpp must NOT wrap this header in extern "C" either). */
 #if defined(__cplusplus)
     #include <atomic>
+    #include <new>
 #elif defined(_MSC_VER) && !defined(__clang__)
     /* MSVC C: Interlocked* APIs; windows.h pulled in under IMPLEMENTATION */
 #else
@@ -877,6 +878,8 @@ void memento_slab_free(memento_slab_t* slab, void* ptr, size_t size);
 #if MEMENTO_ENABLE_VALGRIND
     #include <valgrind/memcheck.h>
     #define MEMENTO_VALGRIND_MALLOCLIKE(p, n) do { \
+        if (RUNNING_ON_VALGRIND) { VALGRIND_MALLOCLIKE_BLOCK((p), (n), 0, 0); } } while (0)
+    #define MEMENTO_VALGRIND_CALLOC_LIKE(p, n) do { \
         if (RUNNING_ON_VALGRIND) { VALGRIND_MALLOCLIKE_BLOCK((p), (n), 0, 1); } } while (0)
     #define MEMENTO_VALGRIND_FREELIKE(p) do { \
         if (RUNNING_ON_VALGRIND) { VALGRIND_FREELIKE_BLOCK((p), 0); } } while (0)
@@ -884,6 +887,7 @@ void memento_slab_free(memento_slab_t* slab, void* ptr, size_t size);
         if (RUNNING_ON_VALGRIND) { VALGRIND_MAKE_MEM_UNDEFINED((p), (n)); } } while (0)
 #else
     #define MEMENTO_VALGRIND_MALLOCLIKE(p, n) do { (void)(p); (void)(n); } while (0)
+    #define MEMENTO_VALGRIND_CALLOC_LIKE(p, n) do { (void)(p); (void)(n); } while (0)
     #define MEMENTO_VALGRIND_FREELIKE(p)      ((void)0)
     #define MEMENTO_VALGRIND_MAKE_UNDEFINED(p, n) do { (void)(p); (void)(n); } while (0)
 #endif
@@ -1281,6 +1285,7 @@ struct memento_thread_heap_s {
     uint64_t class_live[MEMENTO_SIZE_CLASS_COUNT];
 #endif
     uint64_t thread_id;
+    uintptr_t trim_generation;
     struct memento_thread_heap_s* registry_next;
     struct memento_thread_heap_s* park_next;
 
@@ -1714,6 +1719,7 @@ static unsigned memento_current_cpu(void);
 #endif
 static memento_thread_heap_t* memento_heap_registry = NULL;
 static memento_thread_heap_t* memento_parked_heaps = NULL;
+static memento_atomic_ptr_t memento_trim_generation = NULL;
 static int memento_initialized = 0;
 
 /* --------------------------------------------------------------------------
@@ -1743,6 +1749,10 @@ static int memento_initialized = 0;
      * branch (a constant 0), not the client-request encoding. */
     #define MEMENTO_VALGRIND_MALLOCLIKE(p, n) do { \
         if (RUNNING_ON_VALGRIND) { \
+            VALGRIND_MALLOCLIKE_BLOCK((p), (n), 0, 0); \
+        } } while (0)
+    #define MEMENTO_VALGRIND_CALLOC_LIKE(p, n) do { \
+        if (RUNNING_ON_VALGRIND) { \
             VALGRIND_MALLOCLIKE_BLOCK((p), (n), 0, 1); \
         } } while (0)
     #define MEMENTO_VALGRIND_FREELIKE(p) do { \
@@ -1755,6 +1765,7 @@ static int memento_initialized = 0;
         } } while (0)
 #else
     #define MEMENTO_VALGRIND_MALLOCLIKE(p, n) do { (void)(p); (void)(n); } while (0)
+    #define MEMENTO_VALGRIND_CALLOC_LIKE(p, n) do { (void)(p); (void)(n); } while (0)
     #define MEMENTO_VALGRIND_FREELIKE(p)      ((void)0)
     #define MEMENTO_VALGRIND_MAKE_UNDEFINED(p, n) do { (void)(p); (void)(n); } while (0)
 #endif
@@ -2109,6 +2120,13 @@ MEMENTO_FORCE_INLINE bool memento_cache_push(memento_size_class_cache_t* MEMENTO
 static void memento_span_purge_stale(memento_thread_heap_t* heap, uint64_t now);
 void memento_span_reclaim(memento_thread_heap_t* heap, memento_span_t* span, size_t sc);
 static uint64_t memento_now_ms(void);
+
+static void memento_heap_process_trim(memento_thread_heap_t* heap) {
+    uintptr_t generation = (uintptr_t)memento_atomic_ptr_load_acquire(&memento_trim_generation);
+    if (heap->trim_generation == generation) return;
+    heap->trim_generation = generation;
+    if (heap->span_free) memento_span_purge_stale(heap, ~(uint64_t)0);
+}
 #if MEMENTO_PAGE_SIZE
 static void memento_page_drain(memento_page_t* pg);
 static memento_page_t* memento_span_page_at(memento_span_t* span, unsigned i);
@@ -2134,6 +2152,7 @@ static void memento_span_collapse_once(memento_span_t* s);
 
 void memento_thread_heap_flush(memento_thread_heap_t* heap) {
     if (MEMENTO_UNLIKELY(heap == NULL)) return;
+    memento_heap_process_trim(heap);
     memento_cached_now_ms = memento_now_ms();
     if (heap->span_free) {
         memento_span_purge_stale(heap, memento_cached_now_ms);
@@ -2497,6 +2516,17 @@ static SRWLOCK memento_pm_lock = SRWLOCK_INIT;
 #define MEMENTO_PM_UNLOCK() ((void)0)
 #endif
 
+static void memento_pm_dir_construct(memento_pm_dir_t* d) {
+#if defined(__cplusplus)
+    new (d) memento_pm_dir_t();
+#elif !defined(_MSC_VER) || defined(__clang__)
+    atomic_init(&d->next, NULL);
+    for (unsigned i = 0; i < MEMENTO_PM_LEAF_LEN; i++) {
+        atomic_init(&d->leaf[i], NULL);
+    }
+#endif
+}
+
 static memento_pm_dir_t* memento_pm_dir(uintptr_t addr, int create) {
     uintptr_t key = addr >> MEMENTO_PM_DIR_SHIFT;
     unsigned b = (unsigned)(key % MEMENTO_PM_BUCKETS);
@@ -2521,6 +2551,7 @@ static memento_pm_dir_t* memento_pm_dir(uintptr_t addr, int create) {
         MEMENTO_PM_UNLOCK();
         return NULL;
     }
+    memento_pm_dir_construct(d);
     d->key = key;
     for (unsigned i = 0; i < MEMENTO_PM_LEAF_LEN; i++) {
         memento_atomic_ptr_store_relaxed(&d->leaf[i], NULL);
@@ -2532,17 +2563,18 @@ static memento_pm_dir_t* memento_pm_dir(uintptr_t addr, int create) {
     return d;
 }
 
-static void memento_pagemap_set(memento_page_t* pg) {
+static int memento_pagemap_set(memento_page_t* pg) {
 #if MEMENTO_PAGE_SIZE
-    if (!pg) return;
+    if (!pg) return 1;
     uintptr_t a = (uintptr_t)pg;
     memento_pm_dir_t* d = memento_pm_dir(a, 1);
-    if (d) {
-        memento_atomic_ptr_store_release(
-            &d->leaf[(a >> MEMENTO_PM_LEAF_SHIFT) & (MEMENTO_PM_LEAF_LEN - 1)], pg);
-    }
+    if (!d) return 0;
+    memento_atomic_ptr_store_release(
+        &d->leaf[(a >> MEMENTO_PM_LEAF_SHIFT) & (MEMENTO_PM_LEAF_LEN - 1)], pg);
+    return 1;
 #else
     (void)pg;
+    return 1;
 #endif
 }
 
@@ -3064,7 +3096,7 @@ MEMENTO_FORCE_INLINE int memento_bmp_first(const uint64_t* b, int nwords) {
 #endif
 }
 
-static void memento_page_reset(memento_page_t* pg, uint8_t sc) {
+static int memento_page_reset(memento_page_t* pg, uint8_t sc) {
     size_t bs = memento_size_class_to_size(sc);
     size_t off = memento_page_payload_off();
     uint32_t nbits = 0;
@@ -3086,7 +3118,7 @@ static void memento_page_reset(memento_page_t* pg, uint8_t sc) {
         }
     }
     pg->nbits = (uint16_t)nbits;
-    memento_pagemap_set(pg);
+    return memento_pagemap_set(pg);
 }
 
 static void memento_page_drain(memento_page_t* pg) {
@@ -3130,7 +3162,10 @@ static memento_page_t* memento_page_claim_virgin(memento_thread_heap_t* heap,
     unsigned i = ++span->carved;
     memento_page_t* pg = memento_span_page_at(span, i);
     memento_carve_commit(heap, sc);
-    memento_page_reset(pg, (uint8_t)sc);
+    if (!memento_page_reset(pg, (uint8_t)sc)) {
+        span->carved--;
+        return NULL;
+    }
     heap->active[sc] = pg;
     memento_carve_bind(heap, sc, pg);
 #if MEMENTO_STATS
@@ -3625,6 +3660,7 @@ MEMENTO_FORCE_INLINE uint8_t memento_kind_for_total(size_t total) {
  * kernel-zeroed block. */
 MEMENTO_NOINLINE void* memento_slow_alloc(memento_thread_heap_t* MEMENTO_RESTRICT heap,
                                                    size_t size, size_t sc, bool* out_fresh) {
+    memento_heap_process_trim(heap);
     if (MEMENTO_LIKELY(size <= MEMENTO_MAX_SIZE_CLASS)) {
         void* ptr = memento_refill_size_class(heap, sc, out_fresh);
         if (ptr) {
@@ -3909,12 +3945,23 @@ MEMENTO_FORCE_INLINE size_t memento_sized_total(const memento_sized_hdr_t* hdr) 
     return (size_t)hdr->size + MEMENTO_SIZED_HEADER_SIZE + extra;
 }
 
+MEMENTO_FORCE_INLINE size_t memento_sized_back(const memento_sized_hdr_t* hdr, const void* user) {
+    return memento_sized_hdr_ok(hdr, user) ? hdr->back_off : MEMENTO_SIZED_HEADER_SIZE;
+}
+
+MEMENTO_FORCE_INLINE memento_large_meta_t* memento_sized_large_meta(
+        const void* user, const memento_sized_hdr_t* hdr) {
+    size_t back = memento_sized_back(hdr, user);
+    return (memento_large_meta_t*)((char*)user - back - MEMENTO_LARGE_META_SIZE);
+}
+
 void* memento_heap_aligned_alloc(memento_thread_heap_t* heap,
                                  size_t alignment, size_t size) {
     if (MEMENTO_UNLIKELY(heap == NULL)) return NULL;
     if (MEMENTO_UNLIKELY(size == 0)) size = 1;
     if (alignment < 16) alignment = 16;
     if (MEMENTO_UNLIKELY(!memento_is_power_of_two(alignment))) return NULL;
+    if (MEMENTO_UNLIKELY(alignment > ((size_t)1u << 31))) return NULL;
 
     size_t extra = (alignment > 16) ? alignment : 0;
     if (MEMENTO_UNLIKELY(size > SIZE_MAX - MEMENTO_SIZED_HEADER_SIZE - extra)) {
@@ -4029,7 +4076,7 @@ void* memento_heap_calloc(memento_thread_heap_t* heap, size_t count, size_t size
     hdr->magic = memento_sized_magic_for((char*)raw + MEMENTO_SIZED_HEADER_SIZE);
     void* user = (char*)raw + MEMENTO_SIZED_HEADER_SIZE;
     if (!fresh) memento_zero_nt(user, user_size);
-    MEMENTO_VALGRIND_MALLOCLIKE(user, user_size);
+    MEMENTO_VALGRIND_CALLOC_LIKE(user, user_size);
     return user;
 }
 
@@ -4086,11 +4133,9 @@ static void memento_sized_free_routed(void* ptr) {
     {
         memento_sized_hdr_t* hdr = (memento_sized_hdr_t*)
             ((char*)ptr - MEMENTO_SIZED_HEADER_SIZE);
-        size_t back = MEMENTO_SIZED_HEADER_SIZE;
-        if (memento_sized_hdr_ok(hdr, ptr)) back = hdr->back_off;
+        size_t back = memento_sized_back(hdr, ptr);
         void* raw = (char*)ptr - back;
-        memento_large_meta_t* meta = (memento_large_meta_t*)
-            ((char*)raw - MEMENTO_LARGE_META_SIZE);
+        memento_large_meta_t* meta = memento_sized_large_meta(ptr, hdr);
         if (meta->magic == MEMENTO_LARGE_MAGIC && meta->pages != 0 && meta->owner) {
             MEMENTO_VALGRIND_FREELIKE(ptr);
             MEMENTO_VALGRIND_MAKE_UNDEFINED(raw, sizeof(memento_foreign_node_t));
@@ -4127,8 +4172,7 @@ size_t memento_heap_usable_size(const void* ptr) {
                 size_t cap = memento_size_class_to_size(memento_size_class_for(total));
                 return (cap > back) ? (cap - back) : 0;
             }
-            const memento_large_meta_t* meta = (const memento_large_meta_t*)
-                ((const char*)ptr - back - MEMENTO_LARGE_META_SIZE);
+            const memento_large_meta_t* meta = memento_sized_large_meta(ptr, hdr);
             if (meta->magic == MEMENTO_LARGE_MAGIC && meta->pages != 0) {
                 size_t cap = ((size_t)meta->pages << 12) - MEMENTO_LARGE_META_SIZE;
                 return (cap > back) ? (cap - back) : 0;
@@ -4186,7 +4230,9 @@ void* memento_heap_realloc(memento_thread_heap_t* heap, void* ptr, size_t new_si
     size_t extra = 0;
     size_t old_total = 0;
     uint8_t kind = MEMENTO_KIND_SMALL;
-    memento_sized_hdr_t* hdr = NULL;
+    memento_sized_hdr_t* hdr = (memento_sized_hdr_t*)
+        ((char*)ptr - MEMENTO_SIZED_HEADER_SIZE);
+    memento_large_meta_t* large_meta = NULL;
 #if MEMENTO_PAGE_SIZE
     memento_page_t* pg = memento_pagemap_lookup(ptr);
     if (pg && pg->sc < MEMENTO_SIZE_CLASS_COUNT) {
@@ -4195,9 +4241,9 @@ void* memento_heap_realloc(memento_thread_heap_t* heap, void* ptr, size_t new_si
         if (bs && (char*)ptr >= payload) {
             unsigned idx = (unsigned)((size_t)((char*)ptr - payload) / bs);
             if (idx < pg->nbits) {
-                void* raw = payload + (size_t)idx * bs;
-                hdr = (memento_sized_hdr_t*)raw;
-                extra = (hdr->align_log2 > 4) ? ((size_t)1 << hdr->align_log2) : 0;
+                if (memento_sized_hdr_ok(hdr, ptr)) {
+                    extra = (hdr->align_log2 > 4) ? ((size_t)1 << hdr->align_log2) : 0;
+                }
                 old_total = bs;
                 kind = MEMENTO_KIND_SMALL;
             }
@@ -4205,16 +4251,11 @@ void* memento_heap_realloc(memento_thread_heap_t* heap, void* ptr, size_t new_si
     } else
 #endif
     {
-        memento_large_meta_t* meta = (memento_large_meta_t*)
-            ((char*)ptr - MEMENTO_SIZED_HEADER_SIZE - MEMENTO_LARGE_META_SIZE);
-        if (meta->magic != MEMENTO_LARGE_MAGIC) {
-            meta = (memento_large_meta_t*)((char*)ptr - MEMENTO_LARGE_META_SIZE);
-        }
-        if (meta->magic == MEMENTO_LARGE_MAGIC) {
-            old_total = (size_t)meta->pages << 12;
-            kind = (meta->pages <= MEMENTO_PAGE_RUN_CLASSES)
+        large_meta = memento_sized_large_meta(ptr, hdr);
+        if (large_meta->magic == MEMENTO_LARGE_MAGIC) {
+            old_total = (size_t)large_meta->pages << 12;
+            kind = (large_meta->pages <= MEMENTO_PAGE_RUN_CLASSES)
                 ? MEMENTO_KIND_PAGE_RUN : MEMENTO_KIND_HUGE;
-            hdr = (memento_sized_hdr_t*)((char*)ptr - MEMENTO_SIZED_HEADER_SIZE);
         }
     }
     if (MEMENTO_UNLIKELY(new_size > SIZE_MAX - MEMENTO_SIZED_HEADER_SIZE - extra)) {
@@ -4226,15 +4267,10 @@ void* memento_heap_realloc(memento_thread_heap_t* heap, void* ptr, size_t new_si
         in_place = memento_size_class_for(old_total)
                 == memento_size_class_for(new_total);
     } else if (kind != MEMENTO_KIND_SMALL && new_total > MEMENTO_MAX_SIZE_CLASS) {
-        memento_large_meta_t* meta = (memento_large_meta_t*)
-            ((char*)ptr - MEMENTO_SIZED_HEADER_SIZE - MEMENTO_LARGE_META_SIZE);
-        if (meta->magic != MEMENTO_LARGE_MAGIC) {
-            meta = (memento_large_meta_t*)((char*)ptr - MEMENTO_LARGE_META_SIZE);
-        }
         size_t need_pages = memento_page_run_pages_for(new_total);
-        in_place = meta->magic == MEMENTO_LARGE_MAGIC
-                && need_pages <= meta->pages
-                && (new_total >= old_total / 2 || need_pages == meta->pages);
+        in_place = large_meta && large_meta->magic == MEMENTO_LARGE_MAGIC
+                && need_pages <= large_meta->pages
+                && (new_total >= old_total / 2 || need_pages == large_meta->pages);
     } else {
         in_place = false;
     }
@@ -4243,10 +4279,11 @@ void* memento_heap_realloc(memento_thread_heap_t* heap, void* ptr, size_t new_si
         return ptr;
     }
 
-    size_t usable = memento_heap_usable_size(ptr);
+    size_t old_size = memento_heap_usable_size(ptr);
+    if (memento_sized_hdr_ok(hdr, ptr)) old_size = hdr->size;
     void* new_ptr = memento_heap_malloc(heap, new_size);
     if (new_ptr) {
-        memcpy(new_ptr, ptr, usable < new_size ? usable : new_size);
+        memcpy(new_ptr, ptr, old_size < new_size ? old_size : new_size);
         memento_heap_mfree(heap, ptr);
     }
     return new_ptr;
@@ -4272,17 +4309,21 @@ void* memento_realloc(void* ptr, size_t new_size) {
         } else
 #endif
         {
-            memento_large_meta_t* meta =
-                (memento_large_meta_t*)((char*)ptr - MEMENTO_LARGE_META_SIZE);
+            memento_sized_hdr_t* hdr = (memento_sized_hdr_t*)
+                ((char*)ptr - MEMENTO_SIZED_HEADER_SIZE);
+            memento_large_meta_t* meta = memento_sized_large_meta(ptr, hdr);
             if (meta->magic == MEMENTO_LARGE_MAGIC) {
                 owner = meta->owner;
             }
         }
         if (MEMENTO_UNLIKELY(owner != memento_tls_heap && owner != NULL)) {
-            size_t usable = memento_heap_usable_size(ptr);
+            size_t old_size = memento_heap_usable_size(ptr);
+            memento_sized_hdr_t* hdr = (memento_sized_hdr_t*)
+                ((char*)ptr - MEMENTO_SIZED_HEADER_SIZE);
+            if (memento_sized_hdr_ok(hdr, ptr)) old_size = hdr->size;
             void* new_ptr = memento_heap_malloc(memento_thread_heap_get(), new_size);
             if (new_ptr) {
-                memcpy(new_ptr, ptr, usable < new_size ? usable : new_size);
+                memcpy(new_ptr, ptr, old_size < new_size ? old_size : new_size);
                 memento_sized_free_routed(ptr);
             }
             return new_ptr;
@@ -5826,6 +5867,7 @@ static void memento_span_free_unlink(memento_thread_heap_t* heap, memento_span_t
 }
 
 static int memento_span_has_live(memento_span_t* span) {
+    if (span->reclaimed || span->sc < 0) return 0;
 #if MEMENTO_PAGE_SIZE
     unsigned pi;
     unsigned lim = memento_span_reset_limit(span);
@@ -5952,17 +5994,18 @@ void memento_malloc_trim(void) {
 #endif
     MEMENTO_REGISTRY_LOCK();
     {
+        uintptr_t generation =
+            (uintptr_t)memento_atomic_ptr_load_relaxed(&memento_trim_generation) + 1u;
+        memento_atomic_ptr_store_release(&memento_trim_generation, (void*)generation);
         memento_thread_heap_t* heap = memento_heap_registry;
         while (heap) {
-            /* Parked spans only. Do not DONTNEED pages of span_partial:
-             * the page header (freelist, bitmap, nused) lives at the base
-             * of each 64 KiB page, and discarding it makes a reusable page
-             * look fully allocated. The next refill then abandons the span. */
-            memento_span_purge_stale(heap, ~(uint64_t)0);
+            /* Active owners consume the generation at their next safe point. */
+            if (heap->parked) memento_span_purge_stale(heap, ~(uint64_t)0);
             heap = heap->registry_next;
         }
     }
     MEMENTO_REGISTRY_UNLOCK();
+    if (memento_tls_heap) memento_heap_process_trim(memento_tls_heap);
 }
 
 memento_mallinfo_t memento_mallinfo(void) {
@@ -6037,16 +6080,31 @@ unsigned long memento_fork_generation_current(void) {
 }
 
 static void memento_atfork_prepare(void) {
+    /* Lock order: registry -> global spans -> VA -> pagemap. */
     MEMENTO_REGISTRY_LOCK();
+#if MEMENTO_PAGE_SIZE
+    MEMENTO_GPAGE_LOCK();
+#endif
+    MEMENTO_VA_LOCK();
+#if MEMENTO_PAGE_SIZE
+    MEMENTO_PM_LOCK();
+#endif
 }
 
 static void memento_atfork_parent(void) {
+#if MEMENTO_PAGE_SIZE
+    MEMENTO_PM_UNLOCK();
+#endif
+    MEMENTO_VA_UNLOCK();
+#if MEMENTO_PAGE_SIZE
+    MEMENTO_GPAGE_UNLOCK();
+#endif
     MEMENTO_REGISTRY_UNLOCK();
 }
 
 static void memento_atfork_child(void) {
-    /* The child is single-threaded now. Re-init the lock (the parent may have
-     * held it), and retire EVERY heap — including the forking thread's own.
+    /* The child is single-threaded now. Re-init every allocator lock and
+     * retire EVERY heap — including the forking thread's own.
      * Its spans are CoW copies of the parent's: allocating on them would
      * duplicate every page the parent keeps dirtying, and the child would
      * bump-carve into pages whose contents it shares. The child's next
@@ -6057,6 +6115,11 @@ static void memento_atfork_child(void) {
      * original heap's foreign stack, drained at memento_shutdown. */
     pthread_mutex_t fresh = PTHREAD_MUTEX_INITIALIZER;
     memento_registry_lock = fresh;
+    memento_va_lock = fresh;
+#if MEMENTO_PAGE_SIZE
+    memento_gpage_lock = fresh;
+    memento_pm_lock = fresh;
+#endif
     memento_parked_heaps = NULL;
 #if MEMENTO_CPU_HEAPS
     memento_cpu_heaps_clear();
