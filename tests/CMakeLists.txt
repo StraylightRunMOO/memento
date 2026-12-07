@@ -61,6 +61,11 @@ target_include_directories(test_bitmap PRIVATE ${PROJECT_SOURCE_DIR}/include)
 target_link_libraries(test_bitmap PRIVATE Threads::Threads)
 add_test(NAME bitmap COMMAND test_bitmap)
 
+add_executable(test_span test_span.c)
+target_include_directories(test_span PRIVATE ${PROJECT_SOURCE_DIR}/include)
+target_link_libraries(test_span PRIVATE Threads::Threads)
+add_test(NAME span COMMAND test_span)
+
 # Stats-free build: MEMENTO_STATS=0 must compile and behave
 add_executable(test_nostats test_core.c)
 target_include_directories(test_nostats PRIVATE ${PROJECT_SOURCE_DIR}/include)
@@ -84,16 +89,17 @@ add_test(NAME cpp COMMAND test_cpp)
 # MSVC: silence CRT secure warnings
 if(MSVC)
     foreach(t test_core test_thread test_sized test_sized_mode test_nostats test_proxy
-               test_proxy_release test_lifecycle test_debug test_bitmap test_wasm_smoke test_cpp)
+               test_proxy_release test_lifecycle test_debug test_bitmap test_span test_wasm_smoke test_cpp)
         target_compile_definitions(${t} PRIVATE _CRT_SECURE_NO_WARNINGS)
     endforeach()
 endif()
 
 set_tests_properties(core thread sized sized_mode proxy proxy_release
-                     lifecycle debug bitmap nostats wasm_smoke cpp PROPERTIES
+                     lifecycle debug bitmap span nostats wasm_smoke cpp PROPERTIES
     TIMEOUT 120
     ENVIRONMENT "MEMENTO_TEST=1"
 )
+set_property(TEST lifecycle APPEND PROPERTY ENVIRONMENT "TSAN_OPTIONS=handle_segv=0")
 
 add_test(NAME cmake_consumer COMMAND ${CMAKE_COMMAND}
     "-DMEMENTO_SOURCE_DIR=${PROJECT_SOURCE_DIR}"
@@ -116,6 +122,15 @@ if(UNIX)
 
     add_executable(shimcheck shimcheck.c)
 
+    # Interposing malloc also intercepts TSan's own allocator. Exercise the
+    # shim uninstrumented while the rest of this build retains TSan.
+    if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+        foreach(t memento_preload shimcheck)
+            target_compile_options(${t} PRIVATE -fno-sanitize=thread)
+            target_link_options(${t} PRIVATE -fno-sanitize=thread)
+        endforeach()
+    endif()
+
     if(APPLE)
         set(MEMENTO_PRELOAD_VAR "DYLD_INSERT_LIBRARIES=$<TARGET_FILE:memento_preload>;DYLD_FORCE_FLAT_NAMESPACE=1")
     else()
@@ -124,10 +139,12 @@ if(UNIX)
 
     add_test(NAME shim COMMAND ${CMAKE_COMMAND} -E env
         ${MEMENTO_PRELOAD_VAR} $<TARGET_FILE:shimcheck>)
-    set_tests_properties(shim PROPERTIES TIMEOUT 60)
+    set_tests_properties(shim PROPERTIES TIMEOUT 60
+        ENVIRONMENT "ASAN_OPTIONS=allocator_may_return_null=1")
 
     # Same, with the atexit heap dump enabled (exercises the report path)
     add_test(NAME shim_dump COMMAND ${CMAKE_COMMAND} -E env
         ${MEMENTO_PRELOAD_VAR} "MEMENTO_DUMP_ATEXIT=1" $<TARGET_FILE:shimcheck>)
-    set_tests_properties(shim_dump PROPERTIES TIMEOUT 60)
+    set_tests_properties(shim_dump PROPERTIES TIMEOUT 60
+        ENVIRONMENT "ASAN_OPTIONS=allocator_may_return_null=1")
 endif()

@@ -224,6 +224,20 @@ TEST(aligned_variants) {
     ASSERT_NULL(memento_aligned_alloc(256, 5000)); /* C11 reject */
 }
 
+TEST(aligned_large_free_updates_stats) {
+    memento_thread_heap_t* heap = memento_thread_heap_get();
+    memento_heap_stats_t before;
+    memento_heap_stats_t after;
+    memento_thread_heap_stats(heap, &before);
+    void* p = memento_heap_aligned_alloc(heap, 256, 300 * 1024);
+    ASSERT_NOT_NULL(p);
+    memento_heap_mfree(heap, p);
+    memento_thread_heap_stats(heap, &after);
+#if MEMENTO_STATS
+    ASSERT_EQ(after.bytes_live, before.bytes_live);
+#endif
+}
+
 TEST(usable_size_monotonic) {
     /* usable_size must always cover the request, and land in the class the
      * header describes. */
@@ -265,12 +279,12 @@ TEST(good_size_matches_usable) {
 typedef struct {
     void* ptrs[256];
     int count;
-    volatile int go;
+    _Atomic int go;
 } handoff_t;
 
 static void* foreign_free_worker(void* arg) {
     handoff_t* h = (handoff_t*)arg;
-    while (!h->go) { /* spin briefly until main fills the batch */ }
+    while (!atomic_load_explicit(&h->go, memory_order_acquire)) { /* spin briefly until main fills the batch */ }
     for (int i = 0; i < h->count; i++) {
         /* No heap, no size — the pointer knows the way home. */
         memento_free(h->ptrs[i]);
@@ -285,6 +299,7 @@ TEST(cross_thread_free_without_size) {
 
     handoff_t h;
     memset(&h, 0, sizeof(h));
+    atomic_init(&h.go, 0);
     for (int i = 0; i < 256; i++) {
         h.ptrs[i] = memento_malloc(64 + (size_t)i);
         ASSERT_NOT_NULL(h.ptrs[i]);
@@ -294,7 +309,7 @@ TEST(cross_thread_free_without_size) {
 
     pthread_t t;
     ASSERT_EQ(pthread_create(&t, NULL, foreign_free_worker, &h), 0);
-    h.go = 1;
+    atomic_store_explicit(&h.go, 1, memory_order_release);
     pthread_join(t, NULL);
 
     /* Owner drains */
@@ -315,6 +330,7 @@ TEST(cross_thread_free_large) {
 
     handoff_t h;
     memset(&h, 0, sizeof(h));
+    atomic_init(&h.go, 0);
     for (int i = 0; i < 16; i++) {
         h.ptrs[i] = memento_malloc((size_t)(16 + i) * 1024);
         ASSERT_NOT_NULL(h.ptrs[i]);
@@ -323,7 +339,7 @@ TEST(cross_thread_free_large) {
 
     pthread_t t;
     ASSERT_EQ(pthread_create(&t, NULL, foreign_free_worker, &h), 0);
-    h.go = 1;
+    atomic_store_explicit(&h.go, 1, memory_order_release);
     pthread_join(t, NULL);
 
     memento_thread_heap_flush(heap);
@@ -337,7 +353,7 @@ TEST(cross_thread_free_large) {
 
 static void* foreign_realloc_worker(void* arg) {
     handoff_t* h = (handoff_t*)arg;
-    while (!h->go) {}
+    while (!atomic_load_explicit(&h->go, memory_order_acquire)) {}
     /* Realloc a block owned by MAIN's heap from here: the header names the
      * owner, so this takes the alloc-here/copy/foreign-free path. */
     void* np = memento_realloc(h->ptrs[0], 5000);
@@ -356,6 +372,7 @@ static void* foreign_realloc_worker(void* arg) {
 TEST(cross_thread_realloc_copy_path) {
     handoff_t h;
     memset(&h, 0, sizeof(h));
+    atomic_init(&h.go, 0);
     h.ptrs[0] = memento_malloc(100);
     ASSERT_NOT_NULL(h.ptrs[0]);
     memset(h.ptrs[0], 0xAB, 100);
@@ -363,7 +380,7 @@ TEST(cross_thread_realloc_copy_path) {
 
     pthread_t t;
     ASSERT_EQ(pthread_create(&t, NULL, foreign_realloc_worker, &h), 0);
-    h.go = 1;
+    atomic_store_explicit(&h.go, 1, memory_order_release);
     pthread_join(t, NULL);
 
     ASSERT_NOT_NULL(h.ptrs[1]);           /* contents verified by worker */
@@ -392,6 +409,7 @@ TEST(report_shows_foreign_pending) {
 
     handoff_t h;
     memset(&h, 0, sizeof(h));
+    atomic_init(&h.go, 0);
     for (int i = 0; i < 64; i++) {
         h.ptrs[i] = memento_malloc(48 + (size_t)i);
         ASSERT_NOT_NULL(h.ptrs[i]);
@@ -400,7 +418,7 @@ TEST(report_shows_foreign_pending) {
 
     pthread_t t;
     ASSERT_EQ(pthread_create(&t, NULL, foreign_free_worker, &h), 0);
-    h.go = 1;
+    atomic_store_explicit(&h.go, 1, memory_order_release);
     pthread_join(t, NULL);
 
     FILE* tmp = tmpfile();
@@ -454,6 +472,7 @@ int main(void) {
     RUN_TEST(realloc_in_place_hysteresis);
     RUN_TEST(size_overflow);
     RUN_TEST(aligned_variants);
+    RUN_TEST(aligned_large_free_updates_stats);
     RUN_TEST(usable_size_monotonic);
     RUN_TEST(good_size_matches_usable);
 #if !defined(_WIN32)

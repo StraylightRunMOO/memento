@@ -117,37 +117,43 @@ TEST(fork_with_live_heaps) {
  * ============================================================================ */
 
 typedef struct {
-    void* gift;             /* allocated on the short-lived thread's heap */
-    volatile int ready;     /* set once gift is published */
-    volatile int done;      /* set once main freed it */
+    _Atomic(void*) gift;    /* allocated on the short-lived thread's heap */
+    _Atomic int ready;      /* set once gift is published */
+    _Atomic int done;       /* set once main freed it */
 } gift_t;
 
 static void* short_lived_worker(void* arg) {
     gift_t* g = (gift_t*)arg;
     /* sized allocation: main will free it with memento_free (no size) */
-    g->gift = memento_malloc(128);
-    if (g->gift) {
-        memset(g->gift, 0x5C, 128);
+    void* gift = memento_malloc(128);
+    if (gift) {
+        memset(gift, 0x5C, 128);
     }
-    g->ready = 1;
-    while (!g->done) { /* wait for main to foreign-free our gift */ }
+    atomic_store_explicit(&g->gift, gift, memory_order_release);
+    atomic_store_explicit(&g->ready, 1, memory_order_release);
+    while (!atomic_load_explicit(&g->done, memory_order_acquire)) {
+        /* wait for main to foreign-free our gift */
+    }
     return NULL;
 }
 
 TEST(thread_exit_with_outstanding_pointer) {
     gift_t g;
     memset(&g, 0, sizeof(g));
+    atomic_init(&g.gift, NULL);
+    atomic_init(&g.ready, 0);
+    atomic_init(&g.done, 0);
 
     pthread_t t;
     ASSERT_EQ(pthread_create(&t, NULL, short_lived_worker, &g), 0);
-    while (!g.ready) { /* spin */ }
-    ASSERT_NOT_NULL(g.gift);
+    while (!atomic_load_explicit(&g.ready, memory_order_acquire)) { /* spin */ }
+    void* gift = atomic_load_explicit(&g.gift, memory_order_acquire);
+    ASSERT_NOT_NULL(gift);
 
-    /* The worker exits; its heap is parked, not destroyed. We free the gift
-     * AFTER the thread is gone — it must land on the parked heap's foreign
-     * stack and be reclaimed (by the next adopter, or at shutdown). */
-    memento_free(g.gift); /* sized free: owner derived from the pointer */
-    g.done = 1;
+    /* Foreign-free the gift while the owner is waiting to exit. Its heap is
+     * then parked, not destroyed, and reclaimed by an adopter or shutdown. */
+    memento_free(gift); /* sized free: owner derived from the pointer */
+    atomic_store_explicit(&g.done, 1, memory_order_release);
     pthread_join(t, NULL);
 
     /* If we got here without a crash, the parked-heap path worked. */

@@ -9,6 +9,9 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 
+struct memento_span_s;
+static void memento_test_gspan_published(struct memento_span_s* span);
+#define MEMENTO_GSPAN_PUBLISHED_HOOK(s) memento_test_gspan_published(s)
 #define MEMENTO_IMPLEMENTATION
 #include "memento.h"
 
@@ -101,6 +104,35 @@
 
 static int passed = 0;
 static int failed = 0;
+
+static memento_atomic_ptr_t handoff_published = NULL;
+static memento_atomic_ptr_t handoff_release = NULL;
+static int handoff_active = 0;
+
+static void memento_test_gspan_published(struct memento_span_s* span) {
+    (void)span;
+    if (!handoff_active) return;
+    memento_atomic_ptr_store_relaxed(&handoff_published, &handoff_published);
+    while (memento_atomic_ptr_load_relaxed(&handoff_release) == NULL) {
+        memento_test_sleep_us(100);
+    }
+}
+
+static memento_span_t* test_span_attach(memento_thread_heap_t* heap, int sc, int parked) {
+    memento_span_t* span = memento_os_alloc_aligned(MEMENTO_SPAN_SIZE, MEMENTO_SPAN_SIZE);
+    if (!span) return NULL;
+    memento_span_init_header(span, heap);
+    span->next = heap->span_list;
+    heap->span_list = span;
+    span->sc = sc;
+    if (parked) {
+        span->reclaimed = 1;
+        span->free_next = heap->span_free;
+        heap->span_free = span;
+        heap->span_free_count++;
+    }
+    return span;
+}
 
 /* ============================================================================
  * Thread Test Helpers
@@ -618,6 +650,57 @@ TEST(stress_threads) {
     #undef DURATION_MS
 }
 
+typedef struct {
+    memento_thread_heap_t* heap;
+    memento_span_t* span;
+} handoff_args_t;
+
+static MEMENTO_TEST_THREAD_RET thread_publish_span(void* arg) {
+    handoff_args_t* args = (handoff_args_t*)arg;
+    memento_span_reclaim(args->heap, args->span, (size_t)args->span->sc);
+    MEMENTO_TEST_THREAD_RETURN(0);
+}
+
+TEST(global_span_concurrent_handoff) {
+    memento_thread_heap_t old_heap = {0};
+    memento_thread_heap_t new_heap = {0};
+    memento_test_thread_t thread;
+    handoff_args_t args;
+    memento_span_t* adopted;
+
+    memento_malloc_trim();
+    for (unsigned i = 0; i < MEMENTO_SPAN_CACHE_MAX; i++) {
+        ASSERT_NOT_NULL(test_span_attach(&old_heap, -1, 1));
+    }
+    args.heap = &old_heap;
+    args.span = test_span_attach(&old_heap, 0, 0);
+    ASSERT_NOT_NULL(args.span);
+
+    handoff_active = 1;
+    {
+        int rc = memento_test_thread_create(&thread, thread_publish_span, &args);
+        if (rc != 0) handoff_active = 0;
+        ASSERT(rc == 0);
+    }
+    while (memento_atomic_ptr_load_relaxed(&handoff_published) == NULL) {
+        memento_test_sleep_us(100);
+    }
+    adopted = memento_span_for_class(&new_heap, 0);
+    memento_atomic_ptr_store_relaxed(&handoff_release, &handoff_release);
+    memento_test_thread_join(thread, NULL);
+    handoff_active = 0;
+
+    ASSERT(adopted == args.span);
+    ASSERT(adopted->owner == &new_heap);
+    ASSERT(new_heap.span_list == adopted);
+    ASSERT(old_heap.span_list != adopted);
+    ASSERT(memento_gspan_head != adopted);
+
+    memento_heap_release_caches(&new_heap);
+    memento_heap_release_caches(&old_heap);
+    memento_malloc_trim();
+}
+
 /* ============================================================================
  * Main
  * ============================================================================ */
@@ -645,6 +728,7 @@ int main(void) {
     printf("\nConcurrent Allocator Tests:\n");
     RUN_TEST(pool_concurrent);
     RUN_TEST(arena_concurrent);
+    RUN_TEST(global_span_concurrent_handoff);
 
     printf("\nStress Tests:\n");
     RUN_TEST(stress_threads);
