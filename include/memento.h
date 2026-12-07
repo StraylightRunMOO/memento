@@ -1,5 +1,5 @@
 /*
- * Memento Memory Allocator Library — v3.1.1
+ * Memento Memory Allocator Library — v3.1.2
  *
  * An instrumented multi-strategy allocator for runtimes and dirty libc.
  *
@@ -67,8 +67,8 @@
 /* Version macros for compile-time checking */
 #define MEMENTO_VERSION_MAJOR 3
 #define MEMENTO_VERSION_MINOR 1
-#define MEMENTO_VERSION_PATCH 1
-#define MEMENTO_VERSION_STRING "3.1.1"
+#define MEMENTO_VERSION_PATCH 2
+#define MEMENTO_VERSION_STRING "3.1.2"
 #define MEMENTO_VERSION ((MEMENTO_VERSION_MAJOR << 16) | \
                          (MEMENTO_VERSION_MINOR << 8) | \
                          MEMENTO_VERSION_PATCH)
@@ -2129,7 +2129,8 @@ void memento_thread_heap_flush(memento_thread_heap_t* heap) {
         memento_page_drain(heap->active[i]);
         if (spilled) heap->page_recycle |= (1u << (unsigned)i);
     }
-    for (memento_span_t* span = heap->span_list; span; span = span->next) {
+    for (memento_span_t* span = heap->span_list, *next; span; span = next) {
+        next = span->next;
         if (span->reclaimed) continue;
         unsigned pi, lim = memento_span_reset_limit(span);
         for (pi = 1; pi <= lim; pi++) {
@@ -2721,6 +2722,7 @@ static void memento_heap_fill_span_cache(memento_thread_heap_t* heap) {
         if (!s) break;
         s->owner = heap;
         s->reclaimed = 0;
+        s->sc = -1;
         s->next = heap->span_list;
         heap->span_list = s;
         s->free_next = heap->span_free;

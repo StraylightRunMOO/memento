@@ -97,8 +97,8 @@ struct Particle {
 
 TEST(version_check) {
     /* Check C API version */
-    ASSERT_EQ(strcmp(memento_version_string(), "3.1.1"), 0);
-    ASSERT_EQ(memento_version_number(), 0x030101);
+    ASSERT_EQ(strcmp(memento_version_string(), "3.1.2"), 0);
+    ASSERT_EQ(memento_version_number(), 0x030102);
     ASSERT(memento_version_check(2, 1, 0));
     ASSERT(!memento_version_check(4, 0, 0));
 }

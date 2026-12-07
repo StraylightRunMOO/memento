@@ -34,9 +34,8 @@ MIT licensed. C11, C++17 wrapper included, Linux/macOS/Windows, and
 Wasm/Emscripten (`MEMENTO_PLATFORM_WASM`: malloc-backed spans, no virtual
 reserve, no `mprotect` guard pages, no `fork`).
 
-Current version: **3.1.1**. This patch rejects size overflow in heap, calloc,
-pool, arena, and stack requests, checks C++ stack capacity multiplication,
-and repairs CMake package installation and subdirectory consumption.
+Current version: **3.1.2**. This patch drains every span during a heap flush
+and clears stale size-class metadata when recycling spans across heaps.
 
 ---
 
@@ -342,7 +341,7 @@ ctest --test-dir build --output-on-failure
 cmake --install build --prefix /your/install/prefix
 ```
 
-Installed consumers can use `find_package(memento 3.1.1 CONFIG REQUIRED)`
+Installed consumers can use `find_package(memento 3.1.2 CONFIG REQUIRED)`
 with `CMAKE_PREFIX_PATH` pointing to that prefix, then link
 `memento::memento`. The same target is available after
 `add_subdirectory(path/to/memento)`. It propagates the include path,
