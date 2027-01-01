@@ -26,7 +26,7 @@ jobs:
             config: Release
           - os: ubuntu-22.04
             config: Debug
-          - os: macos-14
+          - os: macos-15
             config: Release
           - os: windows-2022
             config: Release

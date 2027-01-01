@@ -171,7 +171,7 @@ public:
     template<typename T>
     MEMENTO_REQUIRES_ALLOCATABLE
     [[nodiscard]] T* allocate_array(size_t count) {
-        if (count > 0 && count > std::numeric_limits<size_t>::max() / sizeof(T)) {
+        if (count > 0 && count > (std::numeric_limits<size_t>::max)() / sizeof(T)) {
             throw std::bad_array_new_length();
         }
         return static_cast<T*>(allocate(sizeof(T) * count));
@@ -517,7 +517,7 @@ public:
 
 private:
     static size_t capacity_bytes(size_t capacity) {
-        if (capacity > std::numeric_limits<size_t>::max() / sizeof(T)) {
+        if (capacity > (std::numeric_limits<size_t>::max)() / sizeof(T)) {
             throw std::bad_array_new_length();
         }
         return capacity * sizeof(T);
@@ -552,7 +552,7 @@ public:
     allocator(const allocator<U>& other) noexcept : heap_(other.heap_) {}
 
     [[nodiscard]] MEMENTO_CPP_FORCE_INLINE T* allocate(std::size_t n) {
-        if (n > std::numeric_limits<std::size_t>::max() / sizeof(T)) {
+        if (n > (std::numeric_limits<std::size_t>::max)() / sizeof(T)) {
             throw std::bad_array_new_length();
         }
         void* ptr = memento_thread_heap_alloc(heap_, n * sizeof(T));

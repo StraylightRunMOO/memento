@@ -1379,7 +1379,8 @@ void* memento_fast_alloc_miss(memento_thread_heap_t* heap, size_t size, size_t s
 void  memento_free_size_class_miss(memento_thread_heap_t* heap, void* ptr, size_t size);
 void  memento_span_reclaim(memento_thread_heap_t* heap, memento_span_t* span, size_t sc);
 void  memento_foreign_push(memento_thread_heap_t* heap, void* ptr, size_t size);
-void  memento_heap_free_local(memento_thread_heap_t* heap, void* ptr, size_t size);
+void  memento_heap_free_local(memento_thread_heap_t* MEMENTO_RESTRICT heap,
+                              void* MEMENTO_RESTRICT ptr, size_t size);
 
 MEMENTO_FORCE_INLINE void* memento_fast_alloc(memento_thread_heap_t* MEMENTO_RESTRICT heap,
                                                size_t size, bool* out_fresh) {
