@@ -1,0 +1,87 @@
+name: Memento CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+    branches: [master]
+    types: [opened, synchronize, reopened, ready_for_review]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: memento-ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  native:
+    name: Native / ${{ matrix.os }} / ${{ matrix.config }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            config: Release
+          - os: ubuntu-22.04
+            config: Debug
+          - os: macos-14
+            config: Release
+          - os: windows-2022
+            config: Release
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=${{ matrix.config }} -DBUILD_TESTING=ON -DBUILD_EXAMPLES=ON -DBUILD_BENCHMARKS=OFF
+      - name: Build
+        run: cmake --build build --config ${{ matrix.config }} --parallel 2
+      - name: Run tests, including installed and add_subdirectory consumers
+        run: ctest --test-dir build -C ${{ matrix.config }} --output-on-failure
+
+  sanitizer:
+    name: Linux / ${{ matrix.sanitizer }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        sanitizer: [address, undefined, thread]
+    env:
+      MEMENTO_TEST: '1'
+      ASAN_OPTIONS: 'detect_leaks=1:halt_on_error=1'
+      UBSAN_OPTIONS: 'halt_on_error=1:print_stacktrace=1'
+      TSAN_OPTIONS: 'halt_on_error=1'
+    steps:
+      - uses: actions/checkout@v4
+      - name: Strict C11 sanitizer regressions
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p build-san
+          for test in pagemap span_handoff thread; do
+            flags=(-std=c11 -D_GNU_SOURCE -O1 -g -pedantic -Wall -Wextra -Werror -pthread -Iinclude -fno-omit-frame-pointer)
+            gcc "${flags[@]}" -fsanitize=${{ matrix.sanitizer }} "tests/test_$test.c" -o "build-san/$test"
+            timeout 120 "build-san/$test"
+          done
+
+  wasm:
+    name: Wasm / Emscripten / Node
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Emscripten from Ubuntu packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y emscripten
+          emcc --version
+          node --version
+      - name: Compile and execute actual Wasm
+        run: |
+          mkdir -p build-wasm
+          emcc -std=c11 -O2 -Iinclude tests/test_wasm_smoke.c -sALLOW_MEMORY_GROWTH=1 -sENVIRONMENT=node -sWASM_ASYNC_COMPILATION=0 -o build-wasm/smoke.js
+          test -s build-wasm/smoke.wasm
+          node build-wasm/smoke.js
