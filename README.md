@@ -37,8 +37,9 @@ reserve, no `mprotect` guard pages, no `fork`).
 Version: **3.1.2** (release candidate). This patch makes page-map directory
 and leaf publication safe for concurrent sized allocations and foreign
 frees, handles page-map metadata exhaustion without publishing an
-unregistered page, and releases directory metadata at quiescent shutdown.
-The 3.1.1 size-overflow and CMake package fixes are retained.
+unregistered page, and makes empty-span transfer atomic with respect to
+cache adoption. Global cached spans and directory metadata are released at
+quiescent shutdown. The 3.1.1 size-overflow and CMake package fixes are retained.
 
 ---
 
@@ -108,6 +109,23 @@ up to 256 B, then steps of at most ~28% up to 8 KiB.
 A page's `nused` counts blocks in user hands. When every page in a span is
 empty, the span is parked for reuse. That's the reclamation design.
 
+**Empty-span ownership handoff.** A span belongs to exactly one heap or
+the global cache. Before global publication the donor removes the span
+from its owner list, clears its owner and list link, and updates its
+span count under the global cache lock. Once unlocked the donor cannot
+touch that span again. A full global cache leaves the span with the donor
+for local reuse/purge. Flush carries its current owner-list link, so
+detaching a span costs O(1) without rescanning the list or following a
+transferred span's link. Batch-adopted surplus spans remain in reclaimed
+state until assigned to a size class; active page and carve cursors are
+retired before reclaim. These operations are on the miss/reclaim paths,
+not the steady-state allocation hit path. Windows uses a statically
+initialized SRW lock for the global cache; POSIX fork handlers acquire
+and release that lock around the fork (fork still requires quiescence).
+Both global trim and shutdown drain the global cache; trim is a
+quiescent operation, since the registry mutex does not serialize active
+heap owners.
+
 **The sized-free page map.** Each 128 MiB address region has a lazily
 allocated directory, indexed by the configured page size (64 KiB by
 default). Bucket heads and page pointers use acquire/release atomics;
@@ -119,7 +137,7 @@ no allocation, mutex, or CAS on C11/C++17 platforms. The MSVC C adapter
 uses Interlocked operations. Normal allocation hits do not use the map.
 Metadata OOM leaves the virgin page slot available for retry and returns
 allocation failure. Directories remain live until quiescent
-`memento_shutdown()`; memory cannot be reclaimed concurrently with a
+`memento_shutdown()`; no directory can be reclaimed concurrently with a
 lookup, and invalid or already-freed pointers are not supported by this
 contract. Shutdown requires all allocator users to stop and all
 allocations/foreign frees to complete; subsequent init is supported.
@@ -370,7 +388,7 @@ embedding the library.
 
 ## Testing
 
-Sixteen ctest suites on native POSIX builds: core API, threads, sized mode, exact mode, proxies
+Seventeen ctest suites on native POSIX builds: core API, threads, sized mode, exact mode, proxies
 (debug and release builds — they differ), lifecycle (fork, thread churn),
 debug enforcement, `MEMENTO_STATS=0`, C++ wrapper, the shim, the
 USR1 dump path, Wasm smoke test, and CMake package/subdirectory consumers.
@@ -378,6 +396,12 @@ The page-map regression also forces eight competing directory creators
 (including hash collisions on 64-bit builds), tests 4096 cross-thread
 sized frees, metadata allocation failure/retry, page removal, and repeated
 shutdown/re-init with balanced metadata allocation/free counts.
+The empty-span handoff regression forces a global publication while a
+receiving thread claims the span before the donor resumes. It checks
+owner-list and free-list invariants, complete flush traversal, local
+fallback when the global cache is full, batch surplus reuse, carve
+cursor retirement and global trim/shutdown/re-init. Cache limits and span
+size are reduced in this test to force the cold path cheaply.
 Overflow regressions cover allocation failure without damaging live blocks. ASan+UBSan
 pass for the non-interposition suites; the shim runs separately in ordinary
 Debug/Release builds. Union line coverage is 83% on

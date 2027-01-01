@@ -30,6 +30,12 @@ if(UNIX AND NOT EMSCRIPTEN)
     target_link_libraries(test_pagemap PRIVATE Threads::Threads)
     add_test(NAME pagemap COMMAND test_pagemap)
     set_tests_properties(pagemap PROPERTIES TIMEOUT 90)
+
+    add_executable(test_span_handoff test_span_handoff.c)
+    target_include_directories(test_span_handoff PRIVATE ${PROJECT_SOURCE_DIR}/include)
+    target_link_libraries(test_span_handoff PRIVATE Threads::Threads)
+    add_test(NAME span_handoff COMMAND test_span_handoff)
+    set_tests_properties(span_handoff PROPERTIES TIMEOUT 90)
 endif()
 
 # The MEMENTO_SIZED=1 build mode: thread-heap API carries headers

@@ -16,7 +16,7 @@ int main(void) {
         fprintf(stderr, "memento_init failed\n");
         return 1;
     }
-    if (strcmp(memento_version_string(), "3.1.1") != 0) {
+    if (strcmp(memento_version_string(), "3.1.2") != 0) {
         fprintf(stderr, "version %s\n", memento_version_string());
         return 1;
     }

@@ -665,6 +665,9 @@ typedef struct memento_mallinfo_s {
 } memento_mallinfo_t;
 
 memento_mallinfo_t memento_mallinfo(void);
+/* Drain the global empty-span cache and purge local cached spans. The
+ * registry lock does not serialize active owners: call from a quiescent
+ * point (no concurrent heap operations), after initialization. */
 void memento_malloc_trim(void);
 
 /* ============================================================================
@@ -2100,6 +2103,10 @@ MEMENTO_FORCE_INLINE bool memento_cache_push(memento_size_class_cache_t* MEMENTO
 
 static void memento_span_purge_stale(memento_thread_heap_t* heap, uint64_t now);
 void memento_span_reclaim(memento_thread_heap_t* heap, memento_span_t* span, size_t sc);
+/* Return nonzero only when the span left the owner's list. If supplied,
+ * link points to the owner's current list entry for span. */
+static int memento_span_reclaim_impl(memento_thread_heap_t* heap, memento_span_t* span,
+                                    size_t sc, memento_span_t** link);
 static uint64_t memento_now_ms(void);
 #if MEMENTO_PAGE_SIZE
 static void memento_page_drain(memento_page_t* pg);
@@ -2153,23 +2160,31 @@ void memento_thread_heap_flush(memento_thread_heap_t* heap) {
         memento_page_drain(heap->active[i]);
         if (spilled) heap->page_recycle |= (1u << (unsigned)i);
     }
-    for (memento_span_t* span = heap->span_list; span; span = span->next) {
-        if (span->reclaimed) continue;
+    /* Keep a link in the owner list, not an iterator into a span that
+     * could be transferred. Successful transfer updates *link in O(1),
+     * so the next iteration does not touch the former span or rescan
+     * the owner list (including when the global cache is full). */
+    for (memento_span_t** link = &heap->span_list; *link;) {
+        memento_span_t* span = *link;
+        if (span->reclaimed) { link = &span->next; continue; }
         unsigned pi, lim = memento_span_reset_limit(span);
         for (pi = 1; pi <= lim; pi++) {
             memento_page_drain(memento_span_page_at(span, pi));
         }
         if (span->sc >= 0 && (size_t)span->sc < MEMENTO_SIZE_CLASS_COUNT &&
             heap->span_partial[span->sc] == span) {
+            link = &span->next;
             continue;
         }
         int busy = 0;
         for (pi = 1; pi <= lim; pi++) {
             if (memento_span_page_at(span, pi)->nused) { busy = 1; break; }
         }
-        if (!busy && span->sc >= 0) {
-            memento_span_reclaim(heap, span, (size_t)span->sc);
+        if (!busy && span->sc >= 0 &&
+            memento_span_reclaim_impl(heap, span, (size_t)span->sc, link)) {
+            continue; /* *link now points at the old owner's successor */
         }
+        link = &span->next;
     }
 #endif
 #if MEMENTO_PLATFORM_POSIX && defined(__linux__) && !MEMENTO_PLATFORM_WASM
@@ -2583,9 +2598,9 @@ MEMENTO_FORCE_INLINE memento_page_t* memento_pagemap_lookup(const void* ptr) {
     return (memento_page_t*)memento_atomic_ptr_load_acquire(&d->leaf[memento_pm_leaf_index(a)]);
 }
 
-/* Every allocator user has finished and every heap has been released.
- * Cached empty global spans may survive shutdown; their next page claim
- * registers the page anew. The once-initialized buckets remain usable. */
+/* Every allocator user has finished and every heap and global cached
+ * span has been released. The once-initialized buckets remain usable
+ * for a subsequent init. */
 static void memento_pm_shutdown(void) {
     for (unsigned i = 0; i < MEMENTO_PM_BUCKETS; ++i) {
         memento_pm_dir_t* d = (memento_pm_dir_t*)memento_atomic_ptr_exchange_acq(
@@ -2608,16 +2623,11 @@ static pthread_mutex_t memento_gpage_lock = PTHREAD_MUTEX_INITIALIZER;
 #define MEMENTO_GPAGE_LOCK()   pthread_mutex_lock(&memento_gpage_lock)
 #define MEMENTO_GPAGE_UNLOCK() pthread_mutex_unlock(&memento_gpage_lock)
 #elif MEMENTO_PLATFORM_WINDOWS
-static CRITICAL_SECTION memento_gpage_lock;
-static int memento_gpage_lock_ready = 0;
-#define MEMENTO_GPAGE_LOCK()   do { \
-    if (!memento_gpage_lock_ready) { \
-        InitializeCriticalSection(&memento_gpage_lock); \
-        memento_gpage_lock_ready = 1; \
-    } \
-    EnterCriticalSection(&memento_gpage_lock); \
-} while (0)
-#define MEMENTO_GPAGE_UNLOCK() LeaveCriticalSection(&memento_gpage_lock)
+/* Vista+ (already required for FLS). Static initialization avoids a
+ * race between the first simultaneous pop/push on Windows. */
+static SRWLOCK memento_gpage_lock = SRWLOCK_INIT;
+#define MEMENTO_GPAGE_LOCK()   AcquireSRWLockExclusive(&memento_gpage_lock)
+#define MEMENTO_GPAGE_UNLOCK() ReleaseSRWLockExclusive(&memento_gpage_lock)
 #else
 #define MEMENTO_GPAGE_LOCK()   ((void)0)
 #define MEMENTO_GPAGE_UNLOCK() ((void)0)
@@ -2636,18 +2646,40 @@ static memento_span_t* memento_gspan_pop(void) {
     return s;
 }
 
-static int memento_gspan_push(memento_span_t* s) {
-    if (!s) return 0;
+/* Transfer an empty span owned exclusively by heap. Flush supplies its
+ * current owner-list link. Other callers find it outside the global
+ * lock, so the critical section is always O(1). On a full global cache
+ * leave every field/link unchanged for the caller's local fallback.
+ * On success the mutex unlock publishes a fully detached span. Neither
+ * this function nor its caller may read/write s after that point. */
+static int memento_gspan_transfer(memento_thread_heap_t* heap, memento_span_t* s,
+                                  memento_span_t** link) {
+#if MEMENTO_GLOBAL_PAGE_CACHE == 0
+    (void)heap;
+    (void)s;
+    (void)link;
+    return 0;
+#else
+    if (!link) {
+        link = &heap->span_list;
+        while (*link && *link != s) link = &(*link)->next;
+    }
+    if (*link != s) return 0;
     MEMENTO_GPAGE_LOCK();
     if (memento_gspan_count >= MEMENTO_GLOBAL_PAGE_CACHE) {
         MEMENTO_GPAGE_UNLOCK();
         return 0;
     }
+    *link = s->next;
+    s->next = NULL;
+    s->owner = NULL;
+    if (heap->stats.span_count) heap->stats.span_count--;
     s->free_next = memento_gspan_head;
     memento_gspan_head = s;
     memento_gspan_count++;
     MEMENTO_GPAGE_UNLOCK();
     return 1;
+#endif
 }
 #endif
 
@@ -2809,7 +2841,10 @@ static void memento_heap_fill_span_cache(memento_thread_heap_t* heap) {
         memento_span_t* s = memento_gspan_pop();
         if (!s) break;
         s->owner = heap;
-        s->reclaimed = 0;
+        /* Still on a free list: keep reclaimed (and the purge deadline)
+         * until span_for_class actually assigns this span to a class.
+         * Otherwise flush can mistake it for an empty active span and
+         * reclaim it a second time. */
         s->next = heap->span_list;
         heap->span_list = s;
         s->free_next = heap->span_free;
@@ -2907,13 +2942,18 @@ static void memento_span_purge_stale(memento_thread_heap_t* heap, uint64_t now) 
     }
 }
 
-void memento_span_reclaim(memento_thread_heap_t* heap,
-                                 memento_span_t* span, size_t sc) {
+static int memento_span_reclaim_impl(memento_thread_heap_t* heap, memento_span_t* span,
+                                    size_t sc, memento_span_t** link) {
+#if !MEMENTO_PAGE_SIZE
+    (void)link;
+#endif
 #if MEMENTO_DEBUG && !MEMENTO_PAGE_SIZE
     if (span->live != 0) memento_debug_fail("span reclaim with live blocks");
 #endif
 #if MEMENTO_PAGE_SIZE
     if (heap->active[sc] && memento_span_of(heap->active[sc]) == span) {
+        /* No cached carve cursor may survive ownership transfer. */
+        memento_carve_commit(heap, sc);
         heap->active[sc] = NULL;
     }
 #endif
@@ -2940,25 +2980,25 @@ void memento_span_reclaim(memento_thread_heap_t* heap,
     span->purge_at = now + MEMENTO_SPAN_PURGE_MS;
     span->reclaimed = 1;
 #if MEMENTO_PAGE_SIZE
-    if (heap->span_free_count >= MEMENTO_SPAN_CACHE_MAX && memento_gspan_push(span)) {
-        {
-            memento_span_t** pp = &heap->span_list;
-            while (*pp) {
-                if (*pp == span) { *pp = span->next; break; }
-                pp = &(*pp)->next;
-            }
-        }
-        span->next = NULL;
-        span->owner = NULL;
-        if (heap->stats.span_count) heap->stats.span_count--;
+#if MEMENTO_SPAN_CACHE_MAX == 0
+    if (memento_gspan_transfer(heap, span, link)) {
+#else
+    if (heap->span_free_count >= MEMENTO_SPAN_CACHE_MAX && memento_gspan_transfer(heap, span, link)) {
+#endif
         memento_span_purge_stale(heap, now);
-        return;
+        return 1; /* span is no longer ours, even to read */
     }
 #endif
     span->free_next = heap->span_free;
     heap->span_free = span;
     heap->span_free_count++;
     memento_span_purge_stale(heap, now);
+    return 0;
+}
+
+void memento_span_reclaim(memento_thread_heap_t* heap,
+                          memento_span_t* span, size_t sc) {
+    (void)memento_span_reclaim_impl(heap, span, sc, NULL);
 }
 
 #if MEMENTO_PAGE_SIZE
@@ -5942,18 +5982,24 @@ void memento_heap_release_caches(memento_thread_heap_t* heap) {
     }
 }
 
-void memento_malloc_trim(void) {
 #if MEMENTO_PAGE_SIZE
+/* Quiescent caller: remove global spans before clearing their page-map
+ * registrations and releasing their mappings. Shared by trim/shutdown. */
+static void memento_gspan_trim(void) {
     memento_span_t* s;
     while ((s = memento_gspan_pop()) != NULL) {
-        {
-            unsigned pi;
-            for (pi = 1; pi < MEMENTO_PAGES_PER_SPAN; pi++) {
-                memento_pagemap_clear(memento_span_page_at(s, pi));
-            }
+        unsigned pi;
+        for (pi = 1; pi < MEMENTO_PAGES_PER_SPAN; pi++) {
+            memento_pagemap_clear(memento_span_page_at(s, pi));
         }
         memento_os_free(s, MEMENTO_SPAN_SIZE);
     }
+}
+#endif
+
+void memento_malloc_trim(void) {
+#if MEMENTO_PAGE_SIZE
+    memento_gspan_trim();
 #endif
     MEMENTO_REGISTRY_LOCK();
     {
@@ -6043,9 +6089,15 @@ unsigned long memento_fork_generation_current(void) {
 
 static void memento_atfork_prepare(void) {
     MEMENTO_REGISTRY_LOCK();
+#if MEMENTO_PAGE_SIZE
+    MEMENTO_GPAGE_LOCK();
+#endif
 }
 
 static void memento_atfork_parent(void) {
+#if MEMENTO_PAGE_SIZE
+    MEMENTO_GPAGE_UNLOCK();
+#endif
     MEMENTO_REGISTRY_UNLOCK();
 }
 
@@ -6060,6 +6112,9 @@ static void memento_atfork_child(void) {
      * Freeing pre-fork pointers in the child stays correct: ownership is
      * resolved through the span header, which routes to the (now retired)
      * original heap's foreign stack, drained at memento_shutdown. */
+#if MEMENTO_PAGE_SIZE
+    MEMENTO_GPAGE_UNLOCK(); /* acquired by this thread in prepare */
+#endif
     pthread_mutex_t fresh = PTHREAD_MUTEX_INITIALIZER;
     memento_registry_lock = fresh;
     memento_parked_heaps = NULL;
@@ -6182,6 +6237,9 @@ void memento_shutdown(void) {
     }
 
 #if MEMENTO_PAGE_SIZE
+    /* Releasing owner heaps may itself have filled the global cache.
+     * Drain it while the page map is still live. */
+    memento_gspan_trim();
     memento_pm_shutdown();
 #endif
 
