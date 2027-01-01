@@ -22,6 +22,16 @@ target_include_directories(test_sized PRIVATE ${PROJECT_SOURCE_DIR}/include)
 target_link_libraries(test_sized PRIVATE Threads::Threads)
 add_test(NAME sized COMMAND test_sized)
 
+# Deterministic page-map insertion races, sized foreign frees, metadata OOM,
+# shutdown/re-init. POSIX threads; normal and sanitizer builds run it.
+if(UNIX AND NOT EMSCRIPTEN)
+    add_executable(test_pagemap test_pagemap.c)
+    target_include_directories(test_pagemap PRIVATE ${PROJECT_SOURCE_DIR}/include)
+    target_link_libraries(test_pagemap PRIVATE Threads::Threads)
+    add_test(NAME pagemap COMMAND test_pagemap)
+    set_tests_properties(pagemap PROPERTIES TIMEOUT 90)
+endif()
+
 # The MEMENTO_SIZED=1 build mode: thread-heap API carries headers
 add_executable(test_sized_mode test_sized_mode.c)
 target_include_directories(test_sized_mode PRIVATE ${PROJECT_SOURCE_DIR}/include)

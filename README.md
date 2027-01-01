@@ -34,9 +34,11 @@ MIT licensed. C11, C++17 wrapper included, Linux/macOS/Windows, and
 Wasm/Emscripten (`MEMENTO_PLATFORM_WASM`: malloc-backed spans, no virtual
 reserve, no `mprotect` guard pages, no `fork`).
 
-Current version: **3.1.1**. This patch rejects size overflow in heap, calloc,
-pool, arena, and stack requests, checks C++ stack capacity multiplication,
-and repairs CMake package installation and subdirectory consumption.
+Version: **3.1.2** (release candidate). This patch makes page-map directory
+and leaf publication safe for concurrent sized allocations and foreign
+frees, handles page-map metadata exhaustion without publishing an
+unregistered page, and releases directory metadata at quiescent shutdown.
+The 3.1.1 size-overflow and CMake package fixes are retained.
 
 ---
 
@@ -105,6 +107,22 @@ up to 256 B, then steps of at most ~28% up to 8 KiB.
 
 A page's `nused` counts blocks in user hands. When every page in a span is
 empty, the span is parked for reuse. That's the reclamation design.
+
+**The sized-free page map.** Each 128 MiB address region has a lazily
+allocated directory, indexed by the configured page size (64 KiB by
+default). Bucket heads and page pointers use acquire/release atomics;
+directory keys and links are immutable after release-CAS insertion. On a
+collision, a failed publisher rechecks the directory chain and discards
+its candidate if another thread has already installed the same key. A
+lookup does two acquire loads in the common single-directory case, with
+no allocation, mutex, or CAS on C11/C++17 platforms. The MSVC C adapter
+uses Interlocked operations. Normal allocation hits do not use the map.
+Metadata OOM leaves the virgin page slot available for retry and returns
+allocation failure. Directories remain live until quiescent
+`memento_shutdown()`; memory cannot be reclaimed concurrently with a
+lookup, and invalid or already-freed pointers are not supported by this
+contract. Shutdown requires all allocator users to stop and all
+allocations/foreign frees to complete; subsequent init is supported.
 
 **Foreign frees** of small blocks CAS onto the *page's* `thread_free` stack
 (same exchange-all drain, now sharded). Large/page-run frees still use the
@@ -352,10 +370,14 @@ embedding the library.
 
 ## Testing
 
-Fifteen ctest suites: core API, threads, sized mode, exact mode, proxies
+Sixteen ctest suites on native POSIX builds: core API, threads, sized mode, exact mode, proxies
 (debug and release builds — they differ), lifecycle (fork, thread churn),
 debug enforcement, `MEMENTO_STATS=0`, C++ wrapper, the shim, the
 USR1 dump path, Wasm smoke test, and CMake package/subdirectory consumers.
+The page-map regression also forces eight competing directory creators
+(including hash collisions on 64-bit builds), tests 4096 cross-thread
+sized frees, metadata allocation failure/retry, page removal, and repeated
+shutdown/re-init with balanced metadata allocation/free counts.
 Overflow regressions cover allocation failure without damaging live blocks. ASan+UBSan
 pass for the non-interposition suites; the shim runs separately in ordinary
 Debug/Release builds. Union line coverage is 83% on
@@ -363,6 +385,34 @@ Debug/Release builds. Union line coverage is 83% on
 `tools/coverage.py`. The number we're proudest of is that the proxy tests
 run against the *release* build — the bug class where release-only
 corruption ate two days of our lives is now pinned by a test.
+
+### Page-map microbenchmark
+
+`bench/pagemap_bench.c` exercises warm lookups and 64-byte sized
+allocation/free churn. Compile the same source against the previous header
+and this header, then alternate the binaries across several repetitions.
+
+```sh
+cc -std=c11 -D_GNU_SOURCE -O3 -march=native -pedantic -Wall -Wextra -Werror \
+   -Iinclude bench/pagemap_bench.c -pthread -o pagemap_bench
+./pagemap_bench
+```
+
+Local x86-64 Xeon Platinum 8573C shared VM, GCC 14.2, seven alternating
+runs per version, each pinned to the same logical CPU. Medians in ns;
+ranges in parentheses. Lookup timing uses 16,777,216 lookups over
+64 or 8192 preallocated, shuffled pointers; churn uses 2,000,000 pairs.
+
+| Operation | 3.1.1 | 3.1.2 candidate |
+|---|---:|---:|
+| Hot 64 lookup | 1.362 (0.926–1.701) | 1.427 (1.192–1.943) |
+| Shuffled 8192 lookup | 1.154 (0.929–1.685) | 1.322 (1.137–2.408) |
+| Sized alloc/free pair | 40.089 (36.076–57.037) | 33.853 (31.903–59.539) |
+
+The large overlapping ranges reflect shared-host variation; these are
+sanity checks, not evidence of a churn speedup or a precise regression.
+The original header's concurrent page allocation/free behavior is not a
+correctness baseline. No ARM or MSVC timing claims are made.
 
 ## Roadmap
 

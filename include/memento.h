@@ -1,5 +1,5 @@
 /*
- * Memento Memory Allocator Library — v3.1.1
+ * Memento Memory Allocator Library — v3.1.2
  *
  * An instrumented multi-strategy allocator for runtimes and dirty libc.
  *
@@ -67,8 +67,8 @@
 /* Version macros for compile-time checking */
 #define MEMENTO_VERSION_MAJOR 3
 #define MEMENTO_VERSION_MINOR 1
-#define MEMENTO_VERSION_PATCH 1
-#define MEMENTO_VERSION_STRING "3.1.1"
+#define MEMENTO_VERSION_PATCH 2
+#define MEMENTO_VERSION_STRING "3.1.2"
 #define MEMENTO_VERSION ((MEMENTO_VERSION_MAJOR << 16) | \
                          (MEMENTO_VERSION_MINOR << 8) | \
                          MEMENTO_VERSION_PATCH)
@@ -90,6 +90,7 @@
  * (memento.hpp must NOT wrap this header in extern "C" either). */
 #if defined(__cplusplus)
     #include <atomic>
+    #include <new> /* placement construction of page-map directory atomics */
 #elif defined(_MSC_VER) && !defined(__clang__)
     /* MSVC C: Interlocked* APIs; windows.h pulled in under IMPLEMENTATION */
 #else
@@ -455,6 +456,11 @@ extern "C" {
     typedef std::atomic<void*> memento_atomic_ptr_t;
     #define memento_atomic_ptr_load_relaxed(p) \
         ((p)->load(std::memory_order_relaxed))
+    #define memento_atomic_ptr_load_acquire(p) \
+        ((p)->load(std::memory_order_acquire))
+    #define memento_atomic_ptr_store_release(p, v) \
+        ((p)->store((v), std::memory_order_release))
+    #define memento_atomic_ptr_init(p, v) std::atomic_init((p), (void*)(v))
     #define memento_atomic_ptr_exchange_acq(p, v) \
         ((p)->exchange((v), std::memory_order_acquire))
     #define memento_atomic_ptr_cas_release(p, expected, desired) \
@@ -470,6 +476,11 @@ extern "C" {
     typedef _Atomic(void*) memento_atomic_ptr_t;
     #define memento_atomic_ptr_load_relaxed(p) \
         atomic_load_explicit((p), memory_order_relaxed)
+    #define memento_atomic_ptr_load_acquire(p) \
+        atomic_load_explicit((p), memory_order_acquire)
+    #define memento_atomic_ptr_store_release(p, v) \
+        atomic_store_explicit((p), (v), memory_order_release)
+    #define memento_atomic_ptr_init(p, v) atomic_init((p), (v))
     #define memento_atomic_ptr_exchange_acq(p, v) \
         atomic_exchange_explicit((p), (v), memory_order_acquire)
     #define memento_atomic_ptr_cas_release(p, expected, desired) \
@@ -537,6 +548,10 @@ static inline int memento_version_check(int major, int minor, int patch) {
  * ============================================================================ */
 
 bool memento_init(void);
+/* Quiescent teardown: all allocations must have been freed, foreign frees
+ * complete, and all other allocator users joined/stopped. No concurrent
+ * allocation, lookup, or trim is allowed. A later init/heap_get can reuse
+ * the once-initialized process resources. */
 void memento_shutdown(void);
 
 /* Get thread-local heap. Creates one on first call — or adopts a parked one
@@ -1576,6 +1591,15 @@ MEMENTO_FORCE_INLINE void memento_thread_heap_free(memento_thread_heap_t* heap, 
         static __forceinline void* memento_atomic_ptr_load_relaxed(memento_atomic_ptr_t* p) {
             return *(void* volatile*)p;
         }
+        static __forceinline void* memento_atomic_ptr_load_acquire(memento_atomic_ptr_t* p) {
+            return InterlockedCompareExchangePointer((PVOID*)p, NULL, NULL);
+        }
+        static __forceinline void memento_atomic_ptr_store_release(memento_atomic_ptr_t* p, void* v) {
+            (void)InterlockedExchangePointer((PVOID*)p, v);
+        }
+        static __forceinline void memento_atomic_ptr_init(memento_atomic_ptr_t* p, void* v) {
+            *p = v; /* private storage, before publication */
+        }
         static __forceinline void* memento_atomic_ptr_exchange_acq(memento_atomic_ptr_t* p, void* v) {
             return InterlockedExchangePointer((PVOID*)p, v);
         }
@@ -2442,71 +2466,136 @@ static void* memento_va_bump(size_t size, size_t align) {
     }
 }
 
-/* Two-level pagemap: dir = addr>>27 (128 MiB), leaf = addr>>16 (64 KiB).
- * Alloc never consults it. Free / shim use it to reject foreign pointers. */
+/* Two-level pagemap: directory covers 128 MiB, leaf covers one allocator
+ * page (64 KiB by default). The allocation hit path never consults it.
+ * A directory is initialized privately, then CAS-published to its bucket.
+ * key and next are immutable thereafter. Leaves are atomic page pointers;
+ * a page's owner registers it after initialization and clears it before
+ * unmapping. Valid allocated blocks keep their span alive by the existing
+ * allocator ownership contract. These atomics do not make stale/invalid
+ * pointers or concurrent shutdown safe. Only a quiescent shutdown removes
+ * directory nodes, so readers need neither locks nor reclamation guards. */
 #define MEMENTO_PM_BUCKETS    128u
 #define MEMENTO_PM_DIR_SHIFT  27
-#define MEMENTO_PM_LEAF_SHIFT 16
-#define MEMENTO_PM_LEAF_LEN   (1u << (MEMENTO_PM_DIR_SHIFT - MEMENTO_PM_LEAF_SHIFT))
-
 #if MEMENTO_PAGE_SIZE
+#if (MEMENTO_PAGE_SIZE & (MEMENTO_PAGE_SIZE - 1u)) != 0 || MEMENTO_PAGE_SIZE > (1u << MEMENTO_PM_DIR_SHIFT)
+    #error "MEMENTO_PAGE_SIZE must be a power of two no larger than the page-map directory"
+#endif
+#define MEMENTO_PM_LEAF_LEN   ((1u << MEMENTO_PM_DIR_SHIFT) / MEMENTO_PAGE_SIZE)
+
 typedef struct memento_pm_dir_s {
     uintptr_t key;
-    memento_page_t* leaf[MEMENTO_PM_LEAF_LEN];
+    memento_atomic_ptr_t leaf[MEMENTO_PM_LEAF_LEN];
     struct memento_pm_dir_s* next;
 } memento_pm_dir_t;
 
-static memento_pm_dir_t* memento_pm_bucket[MEMENTO_PM_BUCKETS];
+static memento_atomic_ptr_t memento_pm_bucket[MEMENTO_PM_BUCKETS];
 
-static memento_pm_dir_t* memento_pm_dir(uintptr_t addr, int create) {
-    uintptr_t key = addr >> MEMENTO_PM_DIR_SHIFT;
-    unsigned b = (unsigned)(key % MEMENTO_PM_BUCKETS);
-    memento_pm_dir_t* d = memento_pm_bucket[b];
-    while (d) {
-        if (d->key == key) return d;
-        d = d->next;
+static void memento_pm_init(void) {
+    for (unsigned i = 0; i < MEMENTO_PM_BUCKETS; ++i) {
+        memento_atomic_ptr_init(&memento_pm_bucket[i], NULL);
     }
-    if (!create) return NULL;
-    d = (memento_pm_dir_t*)MEMENTO_MALLOC(sizeof(*d));
-    if (!d) return NULL;
-    memset(d, 0, sizeof(*d));
-    d->key = key;
-    d->next = memento_pm_bucket[b];
-    memento_pm_bucket[b] = d;
+}
+
+MEMENTO_FORCE_INLINE memento_pm_dir_t* memento_pm_find(memento_pm_dir_t* d,
+                                                       uintptr_t key) {
+    while (d && d->key != key) d = d->next;
     return d;
 }
 
-static void memento_pagemap_set(memento_page_t* pg) {
-#if MEMENTO_PAGE_SIZE
-    if (!pg) return;
-    uintptr_t a = (uintptr_t)pg;
-    memento_pm_dir_t* d = memento_pm_dir(a, 1);
-    if (d) {
-        d->leaf[(a >> MEMENTO_PM_LEAF_SHIFT) & (MEMENTO_PM_LEAF_LEN - 1)] = pg;
-    }
-#else
-    (void)pg;
+static void memento_pm_dir_free(memento_pm_dir_t* d) {
+#if defined(__cplusplus)
+    d->~memento_pm_dir_t();
 #endif
+    MEMENTO_FREE(d, sizeof(*d));
+}
+
+/* No allocator call, lock, CAS, or leaf allocation on read-only lookup.
+ * On the rare directory miss, competing creators use a fresh acquire
+ * snapshot after every failed CAS. The re-scan is essential: publishing
+ * two directories for the same key would split their registrations. */
+static memento_pm_dir_t* memento_pm_dir(uintptr_t addr, int create) {
+    uintptr_t key = addr >> MEMENTO_PM_DIR_SHIFT;
+    unsigned b = (unsigned)(key % MEMENTO_PM_BUCKETS);
+    memento_atomic_ptr_t* bucket = &memento_pm_bucket[b];
+    memento_pm_dir_t* head = (memento_pm_dir_t*)memento_atomic_ptr_load_acquire(bucket);
+    memento_pm_dir_t* d = memento_pm_find(head, key);
+    if (d || !create) return d;
+
+    void* raw = MEMENTO_MALLOC(sizeof(memento_pm_dir_t));
+    if (!raw) {
+        /* A competing creator may already have installed the directory. */
+        return memento_pm_find(
+            (memento_pm_dir_t*)memento_atomic_ptr_load_acquire(bucket), key);
+    }
+#if defined(__cplusplus)
+    d = ::new (raw) memento_pm_dir_t;
+#else
+    d = (memento_pm_dir_t*)raw;
+#endif
+    d->key = key;
+    for (size_t i = 0; i < MEMENTO_PM_LEAF_LEN; ++i) {
+        memento_atomic_ptr_init(&d->leaf[i], NULL);
+    }
+
+    for (;;) {
+        d->next = head;
+        void* expected = (void*)head;
+        if (memento_atomic_ptr_cas_release(bucket, expected, (void*)d)) return d;
+        /* Do not depend on the CAS helper updating expected on failure
+         * (the MSVC C Interlocked adapter takes it by value). */
+        head = (memento_pm_dir_t*)memento_atomic_ptr_load_acquire(bucket);
+        memento_pm_dir_t* winner = memento_pm_find(head, key);
+        if (winner) {
+            memento_pm_dir_free(d);
+            return winner;
+        }
+    }
+}
+
+MEMENTO_FORCE_INLINE size_t memento_pm_leaf_index(uintptr_t addr) {
+    return (size_t)((addr / MEMENTO_PAGE_SIZE) & (MEMENTO_PM_LEAF_LEN - 1u));
+}
+
+/* Call only with a directory already reserved: once the page header is
+ * reset, publication cannot fail. */
+MEMENTO_FORCE_INLINE void memento_pagemap_publish(memento_pm_dir_t* d,
+                                                 memento_page_t* pg) {
+    memento_atomic_ptr_store_release(&d->leaf[memento_pm_leaf_index((uintptr_t)pg)],
+                                      (void*)pg);
 }
 
 static void memento_pagemap_clear(memento_page_t* pg) {
-#if MEMENTO_PAGE_SIZE
-    if (!pg) return;
     uintptr_t a = (uintptr_t)pg;
     memento_pm_dir_t* d = memento_pm_dir(a, 0);
     if (d) {
-        d->leaf[(a >> MEMENTO_PM_LEAF_SHIFT) & (MEMENTO_PM_LEAF_LEN - 1)] = NULL;
+        memento_atomic_ptr_store_release(&d->leaf[memento_pm_leaf_index(a)], NULL);
     }
-#else
-    (void)pg;
-#endif
 }
 
 MEMENTO_FORCE_INLINE memento_page_t* memento_pagemap_lookup(const void* ptr) {
     uintptr_t a = (uintptr_t)ptr;
-    memento_pm_dir_t* d = memento_pm_dir(a, 0);
+    uintptr_t key = a >> MEMENTO_PM_DIR_SHIFT;
+    unsigned b = (unsigned)(key % MEMENTO_PM_BUCKETS);
+    memento_pm_dir_t* d = memento_pm_find(
+        (memento_pm_dir_t*)memento_atomic_ptr_load_acquire(&memento_pm_bucket[b]), key);
     if (!d) return NULL;
-    return d->leaf[(a >> MEMENTO_PM_LEAF_SHIFT) & (MEMENTO_PM_LEAF_LEN - 1)];
+    return (memento_page_t*)memento_atomic_ptr_load_acquire(&d->leaf[memento_pm_leaf_index(a)]);
+}
+
+/* Every allocator user has finished and every heap has been released.
+ * Cached empty global spans may survive shutdown; their next page claim
+ * registers the page anew. The once-initialized buckets remain usable. */
+static void memento_pm_shutdown(void) {
+    for (unsigned i = 0; i < MEMENTO_PM_BUCKETS; ++i) {
+        memento_pm_dir_t* d = (memento_pm_dir_t*)memento_atomic_ptr_exchange_acq(
+            &memento_pm_bucket[i], NULL);
+        while (d) {
+            memento_pm_dir_t* next = d->next;
+            memento_pm_dir_free(d);
+            d = next;
+        }
+    }
 }
 #endif /* MEMENTO_PAGE_SIZE */
 
@@ -3018,7 +3107,6 @@ static void memento_page_reset(memento_page_t* pg, uint8_t sc) {
         }
     }
     pg->nbits = (uint16_t)nbits;
-    memento_pagemap_set(pg);
 }
 
 static void memento_page_drain(memento_page_t* pg) {
@@ -3059,10 +3147,16 @@ MEMENTO_FORCE_INLINE int memento_page_has_free(const memento_page_t* pg) {
 static memento_page_t* memento_page_claim_virgin(memento_thread_heap_t* heap,
                                                  memento_span_t* span, size_t sc) {
     if (span->carved + 1u >= MEMENTO_PAGES_PER_SPAN) return NULL;
-    unsigned i = ++span->carved;
+    unsigned i = span->carved + 1u;
     memento_page_t* pg = memento_span_page_at(span, i);
+    memento_pm_dir_t* dir = memento_pm_dir((uintptr_t)pg, 1);
+    /* Never hand out a page that sized-free cannot discover. On OOM the
+     * virgin slot remains unclaimed and can be retried later. */
+    if (MEMENTO_UNLIKELY(!dir)) return NULL;
+    span->carved = i;
     memento_carve_commit(heap, sc);
     memento_page_reset(pg, (uint8_t)sc);
+    memento_pagemap_publish(dir, pg);
     heap->active[sc] = pg;
     memento_carve_bind(heap, sc, pg);
 #if MEMENTO_STATS
@@ -3105,8 +3199,11 @@ static memento_page_t* memento_page_acquire(memento_thread_heap_t* heap, size_t 
         }
         heap->page_recycle &= ~(1u << (unsigned)sc);
     }
-    pg = memento_page_claim_virgin(heap, span, sc);
-    if (pg) return pg;
+    if (span->carved + 1u < MEMENTO_PAGES_PER_SPAN) {
+        /* NULL here means allocation of page-map metadata failed, not
+         * that the span is full. Do not abandon a retryable virgin slot. */
+        return memento_page_claim_virgin(heap, span, sc);
+    }
     /* Span is fully carved. Park it and take a new one. */
     heap->span_partial[sc] = NULL;
     span = memento_span_for_class(heap, sc);
@@ -6027,6 +6124,9 @@ static BOOL CALLBACK memento_init_once_cb(PINIT_ONCE once, PVOID param, PVOID* c
     memento_fls_ready = 1;
     memento_apply_env();
     memento_va_init();
+#if MEMENTO_PAGE_SIZE
+    memento_pm_init();
+#endif
     memento_initialized = 1;
     return TRUE;
 }
@@ -6037,6 +6137,9 @@ static void memento_init_once_body(void) {
         memento_atfork_register();
         memento_apply_env();
         memento_va_init();
+#if MEMENTO_PAGE_SIZE
+        memento_pm_init();
+#endif
         memento_initialized = 1;
     }
 }
@@ -6077,6 +6180,10 @@ void memento_shutdown(void) {
         MEMENTO_ALIGNED_FREE(heap);
         heap = next;
     }
+
+#if MEMENTO_PAGE_SIZE
+    memento_pm_shutdown();
+#endif
 
     /* The once-guarded resources (TLS key / FLS slot, registry lock, atfork
      * handlers) stay armed: they cost nothing idle, pthread_once cannot
