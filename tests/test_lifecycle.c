@@ -265,9 +265,9 @@ TEST(atfork_registers) {
 }
 
 TEST(guarded_arena_guard_page_faults) {
-    /* The guarded arena puts a PROT_NONE page at the block's high-water
-     * mark. A child that marches past the end of its allocation must die
-     * on that page instead of silently corrupting whatever follows. */
+    /* The guarded arena puts a no-access page at the block's high-water
+     * mark. Verify the protection on Windows; verify an actual access
+     * fault in a child process on POSIX. */
     memento_thread_heap_t* heap = memento_thread_heap_get();
     memento_arena_t* arena = memento_arena_create_guarded(4096, heap);
     ASSERT_NOT_NULL(arena);
@@ -280,15 +280,22 @@ TEST(guarded_arena_guard_page_faults) {
     p[0] = 1;
     p[63] = 1;
 
+    size_t page = memento_guard_page_size();
+    ASSERT(page > 0 && arena->current->map_size >= 2 * page);
+    unsigned char* guard = (unsigned char*)arena->current + arena->current->map_size - page;
+#if defined(_WIN32)
+    /* Windows commits the live region and leaves the trailing page
+     * reserved/no-access. Inspect protection without crashing the process. */
+    MEMORY_BASIC_INFORMATION info;
+    ASSERT(VirtualQuery(guard, &info, sizeof(info)) == sizeof(info));
+    ASSERT(info.State == MEM_RESERVE ||
+           (info.State == MEM_COMMIT && (info.Protect & PAGE_NOACCESS)));
+#else
     pid_t pid = fork();
     ASSERT(pid >= 0);
     if (pid == 0) {
-        /* The guard page starts within one page of the block's high-water
-         * mark; this march stays well inside the mapping so ONLY the
-         * guard can stop us. */
-        for (size_t i = 64; i < 4096 + 5120; i += 64) {
-            p[i] = 1;
-        }
+        /* Touch the actual guard, including on 16/64 KiB OS pages. */
+        *(volatile unsigned char*)guard = 1;
         _exit(0); /* no guard: survived -> parent fails the test */
     }
     int status = 0;
@@ -299,8 +306,9 @@ TEST(guarded_arena_guard_page_faults) {
         ASSERT(WEXITSTATUS(status) != 0);
     } else {
         ASSERT(WIFSIGNALED(status));
-        ASSERT_EQ(WTERMSIG(status), SIGSEGV);
+        ASSERT(WTERMSIG(status) == SIGSEGV || WTERMSIG(status) == SIGBUS);
     }
+#endif
     memento_arena_destroy(arena);
 }
 

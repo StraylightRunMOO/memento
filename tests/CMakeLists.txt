@@ -123,20 +123,18 @@ set_tests_properties(cmake_consumer PROPERTIES TIMEOUT 120)
 
 # ---------------------------------------------------------------------------
 # malloc interposition shim: build the LD_PRELOAD library and run a plain
-# libc-malloc consumer under it (Linux/macOS only)
+# libc-malloc consumer under it (Linux/glibc). Darwin's allocator
+# interposition and malloc introspection APIs are different; the native
+# API tests remain enabled on macOS.
 # ---------------------------------------------------------------------------
-if(UNIX)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     add_library(memento_preload SHARED ${PROJECT_SOURCE_DIR}/shim/memento_malloc.c)
     target_include_directories(memento_preload PRIVATE ${PROJECT_SOURCE_DIR}/include)
     target_link_libraries(memento_preload PRIVATE Threads::Threads)
 
     add_executable(shimcheck shimcheck.c)
 
-    if(APPLE)
-        set(MEMENTO_PRELOAD_VAR "DYLD_INSERT_LIBRARIES=$<TARGET_FILE:memento_preload>;DYLD_FORCE_FLAT_NAMESPACE=1")
-    else()
-        set(MEMENTO_PRELOAD_VAR "LD_PRELOAD=$<TARGET_FILE:memento_preload>")
-    endif()
+    set(MEMENTO_PRELOAD_VAR "LD_PRELOAD=$<TARGET_FILE:memento_preload>")
 
     add_test(NAME shim COMMAND ${CMAKE_COMMAND} -E env
         ${MEMENTO_PRELOAD_VAR} $<TARGET_FILE:shimcheck>)

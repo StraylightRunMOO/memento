@@ -56,6 +56,9 @@
  * MAP_ANON spellings). Must come before the first system header to take
  * effect; harmless if the user already included system headers. */
 #if !defined(_WIN32)
+    #if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+        #define _DARWIN_C_SOURCE 1
+    #endif
     #ifndef _DEFAULT_SOURCE
         #define _DEFAULT_SOURCE 1
     #endif
@@ -84,6 +87,9 @@
 #include <stdlib.h>
 #include <stdio.h>
 #include <limits.h>
+#if defined(_MSC_VER) && !defined(__clang__)
+    #include <intrin.h>
+#endif
 
 /* Atomics for the per-heap foreign-free stack and the park list.
  * Included BEFORE any extern "C" so C++ <atomic> is not pulled into C linkage
@@ -92,7 +98,7 @@
     #include <atomic>
     #include <new> /* placement construction of page-map directory atomics */
 #elif defined(_MSC_VER) && !defined(__clang__)
-    /* MSVC C: Interlocked* APIs; windows.h pulled in under IMPLEMENTATION */
+    /* MSVC C: Interlocked intrinsics are available without windows.h. */
 #else
     #include <stdatomic.h>
 #endif
@@ -470,8 +476,32 @@ extern "C" {
     #define memento_atomic_ptr_store_relaxed(p, v) \
         ((p)->store((v), std::memory_order_relaxed))
 #elif defined(_MSC_VER) && !defined(__clang__)
-    /* Defined as opaque void*; Interlocked ops in IMPLEMENTATION block */
     typedef void* memento_atomic_ptr_t;
+    /* The exact-size inline free path uses these before IMPLEMENTATION,
+     * including in a separate consumer TU. Interlocked provides stronger
+     * ordering than requested; no racy volatile loads. */
+    MEMENTO_FORCE_INLINE void* memento_atomic_ptr_load_acquire(memento_atomic_ptr_t* p) {
+        return _InterlockedCompareExchangePointer((void* volatile*)p, NULL, NULL);
+    }
+    MEMENTO_FORCE_INLINE void* memento_atomic_ptr_load_relaxed(memento_atomic_ptr_t* p) {
+        return memento_atomic_ptr_load_acquire(p);
+    }
+    MEMENTO_FORCE_INLINE void memento_atomic_ptr_store_release(memento_atomic_ptr_t* p, void* v) {
+        (void)_InterlockedExchangePointer((void* volatile*)p, v);
+    }
+    MEMENTO_FORCE_INLINE void memento_atomic_ptr_store_relaxed(memento_atomic_ptr_t* p, void* v) {
+        memento_atomic_ptr_store_release(p, v);
+    }
+    MEMENTO_FORCE_INLINE void memento_atomic_ptr_init(memento_atomic_ptr_t* p, void* v) {
+        *p = v; /* private storage before publication */
+    }
+    MEMENTO_FORCE_INLINE void* memento_atomic_ptr_exchange_acq(memento_atomic_ptr_t* p, void* v) {
+        return _InterlockedExchangePointer((void* volatile*)p, v);
+    }
+    MEMENTO_FORCE_INLINE int memento_atomic_ptr_cas_release(
+            memento_atomic_ptr_t* p, void* expected, void* desired) {
+        return _InterlockedCompareExchangePointer((void* volatile*)p, desired, expected) == expected;
+    }
 #else
     typedef _Atomic(void*) memento_atomic_ptr_t;
     #define memento_atomic_ptr_load_relaxed(p) \
@@ -1587,34 +1617,6 @@ MEMENTO_FORCE_INLINE void memento_thread_heap_free(memento_thread_heap_t* heap, 
     #ifndef MEMENTO_MUNMAP
         #define MEMENTO_MUNMAP(ptr, size) \
             ((void)(size), VirtualFree((ptr), 0, MEM_RELEASE))
-    #endif
-
-    /* MSVC C Interlocked atomics (when not using stdatomic / C++) */
-    #if defined(_MSC_VER) && !defined(__clang__) && !defined(__cplusplus)
-        static __forceinline void* memento_atomic_ptr_load_relaxed(memento_atomic_ptr_t* p) {
-            return *(void* volatile*)p;
-        }
-        static __forceinline void* memento_atomic_ptr_load_acquire(memento_atomic_ptr_t* p) {
-            return InterlockedCompareExchangePointer((PVOID*)p, NULL, NULL);
-        }
-        static __forceinline void memento_atomic_ptr_store_release(memento_atomic_ptr_t* p, void* v) {
-            (void)InterlockedExchangePointer((PVOID*)p, v);
-        }
-        static __forceinline void memento_atomic_ptr_init(memento_atomic_ptr_t* p, void* v) {
-            *p = v; /* private storage, before publication */
-        }
-        static __forceinline void* memento_atomic_ptr_exchange_acq(memento_atomic_ptr_t* p, void* v) {
-            return InterlockedExchangePointer((PVOID*)p, v);
-        }
-        static __forceinline int memento_atomic_ptr_cas_release(
-                memento_atomic_ptr_t* p, void* expected, void* desired) {
-            void* prev = InterlockedCompareExchangePointer((PVOID*)p, desired, expected);
-            return prev == expected;
-        }
-        static __forceinline void memento_atomic_ptr_store_relaxed(
-                memento_atomic_ptr_t* p, void* v) {
-            *(void* volatile*)p = v;
-        }
     #endif
 
     /* Registry lock: initialized inside the InitOnce callback (see
@@ -3051,10 +3053,31 @@ MEMENTO_FORCE_INLINE void* memento_carve_take(memento_thread_heap_t* heap, size_
     return p;
 }
 
+/* Call only for nonzero input. MSVC does not expose GCC's ctz builtins. */
+MEMENTO_FORCE_INLINE unsigned memento_ctz32_nonzero(uint32_t x) {
+#if defined(_MSC_VER) && !defined(__clang__)
+    unsigned long bit;
+    (void)_BitScanForward(&bit, (unsigned long)x);
+    return (unsigned)bit;
+#else
+    return (unsigned)__builtin_ctz(x);
+#endif
+}
+
+MEMENTO_FORCE_INLINE unsigned memento_ctz64_nonzero(uint64_t x) {
+#if defined(_MSC_VER) && !defined(__clang__)
+    uint32_t lo = (uint32_t)x;
+    if (lo) return memento_ctz32_nonzero(lo);
+    return 32u + memento_ctz32_nonzero((uint32_t)(x >> 32));
+#else
+    return (unsigned)__builtin_ctzll(x);
+#endif
+}
+
 MEMENTO_FORCE_INLINE int memento_bmp_first_scalar(const uint64_t* b, int nwords) {
     int i;
     for (i = 0; i < nwords; i++) {
-        if (b[i]) return i * 64 + (int)__builtin_ctzll(b[i]);
+        if (b[i]) return i * 64 + (int)memento_ctz64_nonzero(b[i]);
     }
     return -1;
 }
@@ -3068,8 +3091,8 @@ MEMENTO_FORCE_INLINE int memento_bmp_first_avx2(const uint64_t* b, int nwords) {
         __m256i eq = _mm256_cmpeq_epi64(v, z);
         unsigned m = (unsigned)~_mm256_movemask_epi8(eq);
         if (m) {
-            int w = __builtin_ctz(m) >> 3;
-            return (i + w) * 64 + (int)__builtin_ctzll(b[i + w]);
+            int w = (int)(memento_ctz32_nonzero(m) >> 3);
+            return (i + w) * 64 + (int)memento_ctz64_nonzero(b[i + w]);
         }
     }
     {
@@ -3086,8 +3109,8 @@ MEMENTO_FORCE_INLINE int memento_bmp_first_avx512(const uint64_t* b, int nwords)
         __m512i v = _mm512_loadu_si512(b + i);
         __mmask8 nz = _mm512_test_epi64_mask(v, v);
         if (nz) {
-            int w = __builtin_ctz((unsigned)nz);
-            return (i + w) * 64 + (int)__builtin_ctzll(b[i + w]);
+            int w = (int)memento_ctz32_nonzero((uint32_t)nz);
+            return (i + w) * 64 + (int)memento_ctz64_nonzero(b[i + w]);
         }
     }
     {
@@ -3103,8 +3126,8 @@ MEMENTO_FORCE_INLINE int memento_bmp_first_neon(const uint64_t* b, int nwords) {
     for (i = 0; i + 2 <= nwords; i += 2) {
         uint64_t lo = b[i];
         uint64_t hi = b[i + 1];
-        if (lo) return i * 64 + (int)__builtin_ctzll(lo);
-        if (hi) return i * 64 + 64 + (int)__builtin_ctzll(hi);
+        if (lo) return i * 64 + (int)memento_ctz64_nonzero(lo);
+        if (hi) return i * 64 + 64 + (int)memento_ctz64_nonzero(hi);
     }
     {
         int r = memento_bmp_first_scalar(b + i, nwords - i);
@@ -4687,10 +4710,27 @@ struct memento_arena_s {
 /* Guarded blocks are standalone OS mappings with a PROT_NONE page at the
  * high-water end; they never come from the size-class spans, because you
  * cannot mprotect one page out of somebody else's span. */
+/* Guard protection is in OS pages, not the allocator's 4 KiB run units.
+ * The syscall is on a guarded block creation path, never a bump allocation. */
+static size_t memento_guard_page_size(void) {
+#if MEMENTO_PLATFORM_WASM
+    return 4096u;
+#elif MEMENTO_PLATFORM_WINDOWS
+    SYSTEM_INFO info;
+    GetSystemInfo(&info);
+    return (size_t)info.dwPageSize;
+#else
+    long n = sysconf(_SC_PAGESIZE);
+    return n > 0 ? (size_t)n : 0;
+#endif
+}
+
 static memento_arena_block_t* memento_arena_block_guarded(size_t capacity) {
-    if (capacity > SIZE_MAX - MEMENTO_ARENA_HEADER_SIZE - 4095u) return NULL;
-    size_t live = memento_align_up(MEMENTO_ARENA_HEADER_SIZE + capacity, 4096);
-    if (live > SIZE_MAX - 4096) return NULL;
+    size_t page = memento_guard_page_size();
+    if (!page || (page & (page - 1u))) return NULL;
+    if (capacity > SIZE_MAX - MEMENTO_ARENA_HEADER_SIZE - (page - 1u)) return NULL;
+    size_t live = memento_align_up(MEMENTO_ARENA_HEADER_SIZE + capacity, page);
+    if (live > SIZE_MAX - page) return NULL;
 #if MEMENTO_PLATFORM_WASM
     /* No sub-region PROT_NONE in linear memory. Map the live size only. */
     {
@@ -4703,11 +4743,11 @@ static memento_arena_block_t* memento_arena_block_guarded(size_t capacity) {
         return block;
     }
 #endif
-    size_t mapped = live + 4096; /* trailing guard page */
+    size_t mapped = live + page; /* trailing guard page */
 #if MEMENTO_PLATFORM_POSIX
     char* base = (char*)MEMENTO_MMAP(mapped);
     if (MEMENTO_UNLIKELY(base == MAP_FAILED)) return NULL;
-    if (mprotect(base + live, 4096, PROT_NONE) != 0) {
+    if (mprotect(base + live, page, PROT_NONE) != 0) {
         MEMENTO_MUNMAP(base, mapped);
         return NULL;
     }

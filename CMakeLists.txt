@@ -9,6 +9,12 @@ set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
+# Darwin exposes MAP_ANON/madvise only when BSD extensions are visible,
+# including for tests that include pthread.h before memento.h.
+if(APPLE)
+    add_compile_definitions(_DARWIN_C_SOURCE)
+endif()
+
 # Options
 option(BUILD_TESTING "Build tests" ON)
 option(BUILD_BENCHMARKS "Build benchmarks" OFF)
@@ -25,6 +31,9 @@ target_include_directories(memento INTERFACE
 )
 target_link_libraries(memento INTERFACE Threads::Threads)
 target_compile_features(memento INTERFACE c_std_11 cxx_std_17)
+if(APPLE)
+    target_compile_definitions(memento INTERFACE _DARWIN_C_SOURCE)
+endif()
 add_library(memento::memento ALIAS memento)
 
 # Testing

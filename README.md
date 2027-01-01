@@ -388,10 +388,20 @@ embedding the library.
 
 ## Testing
 
-Seventeen ctest suites on native POSIX builds: core API, threads, sized mode, exact mode, proxies
+Seventeen CTest suites on Linux/glibc: core API, threads, sized mode, exact mode, proxies
 (debug and release builds — they differ), lifecycle (fork, thread churn),
 debug enforcement, `MEMENTO_STATS=0`, C++ wrapper, the shim, the
 USR1 dump path, Wasm smoke test, and CMake package/subdirectory consumers.
+The Linux/glibc interposition shim and its tests are Linux-only; Windows
+and macOS run the native allocator and package tests. Guarded arenas use
+the actual OS protection page size (including 16 KiB Darwin pages); the
+lifecycle test verifies no-access protection on Windows and a fault on POSIX.
+
+The [CI workflow](.github/workflows/ci.yml) builds native C and C++ tests
+and examples on Linux (Debug and Release), macOS, and Windows. Separate
+Linux jobs exercise the page-map, span-handoff, and thread regressions
+under ASan with leak detection, UBSan, and TSan using strict C11 warnings.
+Emscripten compiles a real Wasm artifact and Node executes the smoke test.
 The page-map regression also forces eight competing directory creators
 (including hash collisions on 64-bit builds), tests 4096 cross-thread
 sized frees, metadata allocation failure/retry, page removal, and repeated
