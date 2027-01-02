@@ -40,6 +40,11 @@ jobs:
         run: cmake --build build --config ${{ matrix.config }} --parallel 2
       - name: Run tests, including installed and add_subdirectory consumers
         run: ctest --test-dir build -C ${{ matrix.config }} --output-on-failure
+      # The optimized Windows thread test has failed intermittently.
+      # A single green execution is not sufficient for release qualification.
+      - name: Windows thread stress repeat (25 executions)
+        if: matrix.os == 'windows-2022'
+        run: ctest --test-dir build -C Release -R "^thread$" --repeat until-fail:25 --output-on-failure
 
   sanitizer:
     name: Linux / ${{ matrix.sanitizer }}
