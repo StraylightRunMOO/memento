@@ -14,6 +14,8 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 
+static void memento_test_atfork_prepare(void);
+#define MEMENTO_ATFORK_PREPARE_HOOK() memento_test_atfork_prepare()
 #define MEMENTO_IMPLEMENTATION
 #include "memento.h"
 
@@ -112,45 +114,196 @@ TEST(fork_with_live_heaps) {
     memento_free(live2);
 }
 
+typedef struct {
+    _Atomic int locked;
+    _Atomic int release;
+    _Atomic int prepared;
+    int status;
+} fork_lock_test_t;
+
+static fork_lock_test_t* atfork_test;
+
+static void memento_test_atfork_prepare(void) {
+    if (atfork_test) {
+        atomic_store_explicit(&atfork_test->prepared, 1, memory_order_release);
+    }
+}
+
+static void* va_lock_worker(void* arg) {
+    fork_lock_test_t* test = arg;
+    MEMENTO_VA_LOCK();
+    atomic_store_explicit(&test->locked, 1, memory_order_release);
+    while (!atomic_load_explicit(&test->release, memory_order_acquire)) {}
+    MEMENTO_VA_UNLOCK();
+    return NULL;
+}
+
+static void* fork_with_locks_worker(void* arg) {
+    fork_lock_test_t* test = arg;
+    pid_t pid = fork();
+    if (pid == 0) {
+        MEMENTO_REGISTRY_LOCK();
+        MEMENTO_REGISTRY_UNLOCK();
+        MEMENTO_GPAGE_LOCK();
+        MEMENTO_GPAGE_UNLOCK();
+        MEMENTO_VA_LOCK();
+        MEMENTO_VA_UNLOCK();
+        void* p = memento_malloc(64);
+        if (p) memento_free(p);
+        _exit(p ? 0 : 1);
+    }
+    if (pid < 0) {
+        test->status = -1;
+    } else {
+        waitpid(pid, &test->status, 0);
+    }
+    return NULL;
+}
+
+TEST(fork_reinitializes_all_allocator_locks) {
+    fork_lock_test_t test;
+    memset(&test, 0, sizeof(test));
+    atomic_init(&test.locked, 0);
+    atomic_init(&test.release, 0);
+    atomic_init(&test.prepared, 0);
+    atfork_test = &test;
+
+    pthread_t lock_thread;
+    pthread_t fork_thread;
+    ASSERT_EQ(pthread_create(&lock_thread, NULL, va_lock_worker, &test), 0);
+    while (!atomic_load_explicit(&test.locked, memory_order_acquire)) {}
+    ASSERT_EQ(pthread_create(&fork_thread, NULL, fork_with_locks_worker, &test), 0);
+    while (!atomic_load_explicit(&test.prepared, memory_order_acquire)) {}
+    atomic_store_explicit(&test.release, 1, memory_order_release);
+    pthread_join(lock_thread, NULL);
+    pthread_join(fork_thread, NULL);
+    atfork_test = NULL;
+    ASSERT(WIFEXITED(test.status));
+    ASSERT_EQ(WEXITSTATUS(test.status), 0);
+}
+
 /* ============================================================================
  * 2. Thread exit while another thread holds a pointer
  * ============================================================================ */
 
 typedef struct {
-    void* gift;             /* allocated on the short-lived thread's heap */
-    volatile int ready;     /* set once gift is published */
-    volatile int done;      /* set once main freed it */
+    _Atomic(void*) gift;    /* allocated on the short-lived thread's heap */
+    _Atomic int ready;      /* set once gift is published */
+    _Atomic int done;       /* set once main freed it */
 } gift_t;
 
 static void* short_lived_worker(void* arg) {
     gift_t* g = (gift_t*)arg;
     /* sized allocation: main will free it with memento_free (no size) */
-    g->gift = memento_malloc(128);
-    if (g->gift) {
-        memset(g->gift, 0x5C, 128);
+    void* gift = memento_malloc(128);
+    if (gift) {
+        memset(gift, 0x5C, 128);
     }
-    g->ready = 1;
-    while (!g->done) { /* wait for main to foreign-free our gift */ }
+    atomic_store_explicit(&g->gift, gift, memory_order_release);
+    atomic_store_explicit(&g->ready, 1, memory_order_release);
+    while (!atomic_load_explicit(&g->done, memory_order_acquire)) {
+        /* wait for main to foreign-free our gift */
+    }
+    return NULL;
+}
+
+static void* exiting_gift_worker(void* arg) {
+    gift_t* g = (gift_t*)arg;
+    void* gift = memento_malloc(128);
+    if (gift) memset(gift, 0x5C, 128);
+    atomic_store_explicit(&g->gift, gift, memory_order_release);
     return NULL;
 }
 
 TEST(thread_exit_with_outstanding_pointer) {
     gift_t g;
     memset(&g, 0, sizeof(g));
+    atomic_init(&g.gift, NULL);
+    atomic_init(&g.ready, 0);
+    atomic_init(&g.done, 0);
 
     pthread_t t;
     ASSERT_EQ(pthread_create(&t, NULL, short_lived_worker, &g), 0);
-    while (!g.ready) { /* spin */ }
-    ASSERT_NOT_NULL(g.gift);
+    while (!atomic_load_explicit(&g.ready, memory_order_acquire)) { /* spin */ }
+    void* gift = atomic_load_explicit(&g.gift, memory_order_acquire);
+    ASSERT_NOT_NULL(gift);
 
-    /* The worker exits; its heap is parked, not destroyed. We free the gift
-     * AFTER the thread is gone — it must land on the parked heap's foreign
-     * stack and be reclaimed (by the next adopter, or at shutdown). */
-    memento_free(g.gift); /* sized free: owner derived from the pointer */
-    g.done = 1;
+    /* Foreign-free the gift while the owner is waiting to exit. Its heap is
+     * then parked, not destroyed, and reclaimed by an adopter or shutdown. */
+    memento_free(gift); /* sized free: owner derived from the pointer */
+    atomic_store_explicit(&g.done, 1, memory_order_release);
     pthread_join(t, NULL);
 
     /* If we got here without a crash, the parked-heap path worked. */
+}
+
+TEST(free_and_realloc_after_owner_exit) {
+    gift_t g;
+    memset(&g, 0, sizeof(g));
+    atomic_init(&g.gift, NULL);
+
+    pthread_t t;
+    ASSERT_EQ(pthread_create(&t, NULL, exiting_gift_worker, &g), 0);
+    pthread_join(t, NULL);
+    void* gift = atomic_load_explicit(&g.gift, memory_order_acquire);
+    ASSERT_NOT_NULL(gift);
+    memento_free(gift);
+
+    atomic_store_explicit(&g.gift, NULL, memory_order_relaxed);
+    ASSERT_EQ(pthread_create(&t, NULL, exiting_gift_worker, &g), 0);
+    pthread_join(t, NULL);
+    gift = atomic_load_explicit(&g.gift, memory_order_acquire);
+    ASSERT_NOT_NULL(gift);
+    unsigned char* grown = memento_realloc(gift, 5000);
+    ASSERT_NOT_NULL(grown);
+    for (unsigned i = 0; i < 128; i++) ASSERT_EQ(grown[i], 0x5C);
+    memento_free(grown);
+}
+
+typedef struct {
+    _Atomic int ready;
+    _Atomic int release;
+    _Atomic int flushed;
+    _Atomic int allow_exit;
+    memento_thread_heap_t* heap;
+    memento_span_t* span;
+} trim_test_t;
+
+static void* trim_owner_worker(void* arg) {
+    trim_test_t* test = arg;
+    test->heap = memento_thread_heap_get();
+    void* p = memento_thread_heap_alloc(test->heap, 128);
+    test->span = memento_span_of(p);
+    memento_thread_heap_free(test->heap, p, 128);
+    test->heap->span_partial[memento_size_class_for(128)] = NULL;
+    memento_thread_heap_flush(test->heap);
+    atomic_store_explicit(&test->ready, 1, memory_order_release);
+    while (!atomic_load_explicit(&test->release, memory_order_acquire)) {}
+    memento_thread_heap_flush(test->heap);
+    atomic_store_explicit(&test->flushed, 1, memory_order_release);
+    while (!atomic_load_explicit(&test->allow_exit, memory_order_acquire)) {}
+    return NULL;
+}
+
+TEST(trim_defers_active_heap_purge) {
+    trim_test_t test;
+    memset(&test, 0, sizeof(test));
+    atomic_init(&test.ready, 0);
+    atomic_init(&test.release, 0);
+    atomic_init(&test.flushed, 0);
+    atomic_init(&test.allow_exit, 0);
+    pthread_t t;
+    ASSERT_EQ(pthread_create(&t, NULL, trim_owner_worker, &test), 0);
+    while (!atomic_load_explicit(&test.ready, memory_order_acquire)) {}
+    ASSERT(test.span != NULL);
+    ASSERT_EQ(test.span->reclaimed, 1);
+    memento_malloc_trim();
+    ASSERT_EQ(test.span->reclaimed, 1);
+    atomic_store_explicit(&test.release, 1, memory_order_release);
+    while (!atomic_load_explicit(&test.flushed, memory_order_acquire)) {}
+    ASSERT_EQ(test.span->reclaimed, 2);
+    atomic_store_explicit(&test.allow_exit, 1, memory_order_release);
+    pthread_join(t, NULL);
 }
 
 /* ============================================================================
@@ -322,7 +475,10 @@ int main(void) {
 
 #if !defined(_WIN32)
     RUN_TEST(fork_with_live_heaps);
+    RUN_TEST(fork_reinitializes_all_allocator_locks);
     RUN_TEST(thread_exit_with_outstanding_pointer);
+    RUN_TEST(free_and_realloc_after_owner_exit);
+    RUN_TEST(trim_defers_active_heap_purge);
     RUN_TEST(heap_recycling_across_threads);
     RUN_TEST(explicit_park_adopt_cycle);
     RUN_TEST(shutdown_then_worker_flush);

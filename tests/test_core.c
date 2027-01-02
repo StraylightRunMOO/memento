@@ -619,7 +619,6 @@ TEST(arena_reset) {
         ASSERT_NOT_NULL(ptr);
     }
     
-    ASSERT_GE(memento_arena_used(arena), 0);
     
     /* Reset */
     memento_arena_reset(arena);

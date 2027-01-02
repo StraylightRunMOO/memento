@@ -40,6 +40,8 @@ frees, handles page-map metadata exhaustion without publishing an
 unregistered page, and makes empty-span transfer atomic with respect to
 cache adoption. Global cached spans and directory metadata are released at
 quiescent shutdown. The 3.1.1 size-overflow and CMake package fixes are retained.
+The integration also drains every assigned span during flush and handles
+cooperative trim of active owners.
 
 ---
 
@@ -378,7 +380,7 @@ ctest --test-dir build --output-on-failure
 cmake --install build --prefix /your/install/prefix
 ```
 
-Installed consumers can use `find_package(memento 3.1.1 CONFIG REQUIRED)`
+Installed consumers can use `find_package(memento 3.1.2 CONFIG REQUIRED)`
 with `CMAKE_PREFIX_PATH` pointing to that prefix, then link
 `memento::memento`. The same target is available after
 `add_subdirectory(path/to/memento)`. It propagates the include path,

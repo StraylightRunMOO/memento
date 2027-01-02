@@ -224,12 +224,63 @@ TEST(aligned_variants) {
             memento_free(p);
         }
     }
+#if SIZE_MAX > UINT32_MAX
+    ASSERT_NULL(memento_heap_aligned_alloc(memento_thread_heap_get(),
+                                           (size_t)1 << 32, 16));
+#endif
     /* musl SIMD case from the README: 64-byte aligned, page-ish buffers */
     void* simd = memento_aligned_alloc(64, 2048);
     ASSERT_NOT_NULL(simd);
     ASSERT(((uintptr_t)simd & 63) == 0);
     memento_free(simd);
     ASSERT_NULL(memento_aligned_alloc(256, 5000)); /* C11 reject */
+}
+
+TEST(aligned_large_free_updates_stats) {
+    memento_thread_heap_t* heap = memento_thread_heap_get();
+    memento_heap_stats_t before;
+    memento_heap_stats_t after;
+    memento_thread_heap_stats(heap, &before);
+    void* p = memento_heap_aligned_alloc(heap, 256, 300 * 1024);
+    ASSERT_NOT_NULL(p);
+    memento_heap_mfree(heap, p);
+    memento_thread_heap_stats(heap, &after);
+#if MEMENTO_STATS
+    ASSERT_EQ(after.bytes_live, before.bytes_live);
+#endif
+}
+
+TEST(aligned_large_realloc_local) {
+    memento_thread_heap_t* heap = memento_thread_heap_get();
+    unsigned char* p = memento_heap_aligned_alloc(heap, 256, 300 * 1024);
+    ASSERT_NOT_NULL(p);
+    for (size_t i = 0; i < 300 * 1024; i++) p[i] = (unsigned char)i;
+    p = memento_heap_realloc(heap, p, 400 * 1024);
+    ASSERT_NOT_NULL(p);
+    for (size_t i = 0; i < 300 * 1024; i++) {
+        ASSERT_EQ(p[i], (unsigned char)i);
+    }
+    memento_heap_mfree(heap, p);
+}
+
+TEST(aligned_large_realloc_capacity) {
+    memento_thread_heap_t* heap = memento_thread_heap_get();
+    for (int delta = -1; delta <= 1; delta++) {
+        size_t old_size = 300 * 1024;
+        unsigned char* p = memento_heap_aligned_alloc(heap, 4096, old_size);
+        ASSERT_NOT_NULL(p);
+        for (size_t i = 0; i < old_size; i++) p[i] = (unsigned char)i;
+        size_t usable = memento_heap_usable_size(p);
+        size_t new_size = (size_t)((ptrdiff_t)usable + delta);
+        p = memento_heap_realloc(heap, p, new_size);
+        ASSERT_NOT_NULL(p);
+        size_t prefix = old_size < new_size ? old_size : new_size;
+        for (size_t i = 0; i < prefix; i++) ASSERT_EQ(p[i], (unsigned char)i);
+        memset(p, 0xa5, new_size);
+        ASSERT_EQ(p[0], 0xa5);
+        ASSERT_EQ(p[new_size - 1], 0xa5);
+        memento_heap_mfree(heap, p);
+    }
 }
 
 TEST(usable_size_monotonic) {
@@ -273,12 +324,13 @@ TEST(good_size_matches_usable) {
 typedef struct {
     void* ptrs[256];
     int count;
-    volatile int go;
+    size_t new_size;
+    _Atomic int go;
 } handoff_t;
 
 static void* foreign_free_worker(void* arg) {
     handoff_t* h = (handoff_t*)arg;
-    while (!h->go) { /* spin briefly until main fills the batch */ }
+    while (!atomic_load_explicit(&h->go, memory_order_acquire)) { /* spin briefly until main fills the batch */ }
     for (int i = 0; i < h->count; i++) {
         /* No heap, no size — the pointer knows the way home. */
         memento_free(h->ptrs[i]);
@@ -293,6 +345,7 @@ TEST(cross_thread_free_without_size) {
 
     handoff_t h;
     memset(&h, 0, sizeof(h));
+    atomic_init(&h.go, 0);
     for (int i = 0; i < 256; i++) {
         h.ptrs[i] = memento_malloc(64 + (size_t)i);
         ASSERT_NOT_NULL(h.ptrs[i]);
@@ -302,7 +355,7 @@ TEST(cross_thread_free_without_size) {
 
     pthread_t t;
     ASSERT_EQ(pthread_create(&t, NULL, foreign_free_worker, &h), 0);
-    h.go = 1;
+    atomic_store_explicit(&h.go, 1, memory_order_release);
     pthread_join(t, NULL);
 
     /* Owner drains */
@@ -323,6 +376,7 @@ TEST(cross_thread_free_large) {
 
     handoff_t h;
     memset(&h, 0, sizeof(h));
+    atomic_init(&h.go, 0);
     for (int i = 0; i < 16; i++) {
         h.ptrs[i] = memento_malloc((size_t)(16 + i) * 1024);
         ASSERT_NOT_NULL(h.ptrs[i]);
@@ -331,7 +385,7 @@ TEST(cross_thread_free_large) {
 
     pthread_t t;
     ASSERT_EQ(pthread_create(&t, NULL, foreign_free_worker, &h), 0);
-    h.go = 1;
+    atomic_store_explicit(&h.go, 1, memory_order_release);
     pthread_join(t, NULL);
 
     memento_thread_heap_flush(heap);
@@ -345,10 +399,10 @@ TEST(cross_thread_free_large) {
 
 static void* foreign_realloc_worker(void* arg) {
     handoff_t* h = (handoff_t*)arg;
-    while (!h->go) {}
+    while (!atomic_load_explicit(&h->go, memory_order_acquire)) {}
     /* Realloc a block owned by MAIN's heap from here: the header names the
      * owner, so this takes the alloc-here/copy/foreign-free path. */
-    void* np = memento_realloc(h->ptrs[0], 5000);
+    void* np = memento_realloc(h->ptrs[0], h->new_size);
     if (np) {
         /* Contents must survive the trip. */
         for (int i = 0; i < 100; i++) {
@@ -361,17 +415,26 @@ static void* foreign_realloc_worker(void* arg) {
     return NULL;
 }
 
+static void* foreign_realloc_zero_worker(void* arg) {
+    handoff_t* h = (handoff_t*)arg;
+    while (!atomic_load_explicit(&h->go, memory_order_acquire)) {}
+    h->ptrs[0] = memento_realloc(h->ptrs[0], 0);
+    return NULL;
+}
+
 TEST(cross_thread_realloc_copy_path) {
     handoff_t h;
     memset(&h, 0, sizeof(h));
+    atomic_init(&h.go, 0);
     h.ptrs[0] = memento_malloc(100);
     ASSERT_NOT_NULL(h.ptrs[0]);
     memset(h.ptrs[0], 0xAB, 100);
     h.ptrs[1] = h.ptrs[0]; /* worker clears this on content mismatch */
+    h.new_size = 5000;
 
     pthread_t t;
     ASSERT_EQ(pthread_create(&t, NULL, foreign_realloc_worker, &h), 0);
-    h.go = 1;
+    atomic_store_explicit(&h.go, 1, memory_order_release);
     pthread_join(t, NULL);
 
     ASSERT_NOT_NULL(h.ptrs[1]);           /* contents verified by worker */
@@ -392,6 +455,41 @@ TEST(cross_thread_realloc_copy_path) {
     memento_free(h.ptrs[0]);
 }
 
+TEST(cross_thread_realloc_aligned_large) {
+    handoff_t h;
+    memset(&h, 0, sizeof(h));
+    atomic_init(&h.go, 0);
+    h.ptrs[0] = memento_aligned_alloc(256, 300 * 1024);
+    ASSERT_NOT_NULL(h.ptrs[0]);
+    memset(h.ptrs[0], 0xAB, 300 * 1024);
+    h.ptrs[1] = h.ptrs[0];
+    h.new_size = 400 * 1024;
+
+    pthread_t t;
+    ASSERT_EQ(pthread_create(&t, NULL, foreign_realloc_worker, &h), 0);
+    atomic_store_explicit(&h.go, 1, memory_order_release);
+    pthread_join(t, NULL);
+
+    ASSERT_NOT_NULL(h.ptrs[1]);
+    ASSERT_NOT_NULL(h.ptrs[0]);
+    ASSERT_GE(memento_usable_size(h.ptrs[0]), 400 * 1024);
+    memento_free(h.ptrs[0]);
+}
+
+TEST(cross_thread_realloc_zero) {
+    handoff_t h;
+    memset(&h, 0, sizeof(h));
+    atomic_init(&h.go, 0);
+    h.ptrs[0] = memento_malloc(100);
+    ASSERT_NOT_NULL(h.ptrs[0]);
+    pthread_t t;
+    ASSERT_EQ(pthread_create(&t, NULL, foreign_realloc_zero_worker, &h), 0);
+    atomic_store_explicit(&h.go, 1, memory_order_release);
+    pthread_join(t, NULL);
+    ASSERT_NULL(h.ptrs[0]);
+    memento_thread_heap_flush(memento_thread_heap_get());
+}
+
 TEST(report_shows_foreign_pending) {
     /* Between the worker's free and our flush, the report must show the
      * blocks parked on the MPSC stack. */
@@ -400,6 +498,7 @@ TEST(report_shows_foreign_pending) {
 
     handoff_t h;
     memset(&h, 0, sizeof(h));
+    atomic_init(&h.go, 0);
     for (int i = 0; i < 64; i++) {
         h.ptrs[i] = memento_malloc(48 + (size_t)i);
         ASSERT_NOT_NULL(h.ptrs[i]);
@@ -408,7 +507,7 @@ TEST(report_shows_foreign_pending) {
 
     pthread_t t;
     ASSERT_EQ(pthread_create(&t, NULL, foreign_free_worker, &h), 0);
-    h.go = 1;
+    atomic_store_explicit(&h.go, 1, memory_order_release);
     pthread_join(t, NULL);
 
     FILE* tmp = tmpfile();
@@ -462,12 +561,17 @@ int main(void) {
     RUN_TEST(realloc_in_place_hysteresis);
     RUN_TEST(size_overflow);
     RUN_TEST(aligned_variants);
+    RUN_TEST(aligned_large_free_updates_stats);
+    RUN_TEST(aligned_large_realloc_local);
+    RUN_TEST(aligned_large_realloc_capacity);
     RUN_TEST(usable_size_monotonic);
     RUN_TEST(good_size_matches_usable);
 #if !defined(_WIN32)
     RUN_TEST(cross_thread_free_without_size);
     RUN_TEST(cross_thread_free_large);
     RUN_TEST(cross_thread_realloc_copy_path);
+    RUN_TEST(cross_thread_realloc_aligned_large);
+    RUN_TEST(cross_thread_realloc_zero);
     RUN_TEST(report_shows_foreign_pending);
 #endif
 
