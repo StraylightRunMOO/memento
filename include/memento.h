@@ -1413,7 +1413,6 @@ void  memento_span_reclaim(memento_thread_heap_t* heap, memento_span_t* span, si
 void  memento_foreign_push(memento_thread_heap_t* heap, void* ptr, size_t size);
 void  memento_heap_free_local(memento_thread_heap_t* MEMENTO_RESTRICT heap,
                               void* MEMENTO_RESTRICT ptr, size_t size);
-static void memento_heap_free_drained(memento_thread_heap_t* heap, void* ptr, size_t size);
 
 MEMENTO_FORCE_INLINE void* memento_fast_alloc(memento_thread_heap_t* MEMENTO_RESTRICT heap,
                                                size_t size, bool* out_fresh) {
@@ -1590,6 +1589,8 @@ MEMENTO_FORCE_INLINE void memento_thread_heap_free(memento_thread_heap_t* heap, 
  * ============================================================================ */
 
 #ifdef MEMENTO_IMPLEMENTATION
+
+static void memento_heap_free_drained(memento_thread_heap_t* heap, void* ptr, size_t size);
 
 #if MEMENTO_SIMD_AVX512 || MEMENTO_SIMD_AVX2
     #include <immintrin.h>
