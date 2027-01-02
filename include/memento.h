@@ -498,10 +498,17 @@ extern "C" {
     MEMENTO_FORCE_INLINE void* memento_atomic_ptr_exchange_acq(memento_atomic_ptr_t* p, void* v) {
         return _InterlockedExchangePointer((void* volatile*)p, v);
     }
-    MEMENTO_FORCE_INLINE int memento_atomic_ptr_cas_release(
-            memento_atomic_ptr_t* p, void* expected, void* desired) {
-        return _InterlockedCompareExchangePointer((void* volatile*)p, desired, expected) == expected;
+    MEMENTO_FORCE_INLINE int memento_atomic_ptr_cas_release_impl(
+            memento_atomic_ptr_t* p, void** expected, void* desired) {
+        void* prior = *expected;
+        void* observed = _InterlockedCompareExchangePointer(
+            (void* volatile*)p, desired, prior);
+        if (observed == prior) return 1;
+        *expected = observed; /* match C11/C++ compare-exchange contract */
+        return 0;
     }
+    #define memento_atomic_ptr_cas_release(p, expected, desired) \
+        memento_atomic_ptr_cas_release_impl((p), &(expected), (desired))
 #else
     typedef _Atomic(void*) memento_atomic_ptr_t;
     #define memento_atomic_ptr_load_relaxed(p) \
@@ -2383,10 +2390,10 @@ static int    memento_va_ready = 0;
 static int memento_va_owns(const void* ptr, size_t size) {
     if (memento_va_ready != 1 || !memento_va_base || !ptr) return 0;
     {
-        const char* p = (const char*)ptr;
-        const char* lo = memento_va_base;
-        const char* hi = memento_va_base + memento_va_cap;
-        return p >= lo && p + size <= hi;
+        uintptr_t p = (uintptr_t)ptr;
+        uintptr_t lo = (uintptr_t)memento_va_base;
+        if (p < lo || size > memento_va_cap) return 0;
+        return p - lo <= memento_va_cap - size;
     }
 }
 
@@ -2466,7 +2473,7 @@ static void* memento_va_bump(size_t size, size_t align) {
         uintptr_t start = (uintptr_t)(memento_va_base + memento_va_off);
         uintptr_t aligned = memento_align_up(start, align);
         size_t off = (size_t)(aligned - (uintptr_t)memento_va_base);
-        if (off + size > memento_va_cap) {
+        if (off > memento_va_cap || size > memento_va_cap - off) {
             MEMENTO_VA_UNLOCK();
             return NULL;
         }
@@ -2560,8 +2567,7 @@ static memento_pm_dir_t* memento_pm_dir(uintptr_t addr, int create) {
         d->next = head;
         void* expected = (void*)head;
         if (memento_atomic_ptr_cas_release(bucket, expected, (void*)d)) return d;
-        /* Do not depend on the CAS helper updating expected on failure
-         * (the MSVC C Interlocked adapter takes it by value). */
+        /* A fresh acquire snapshot is required after a CAS failure. */
         head = (memento_pm_dir_t*)memento_atomic_ptr_load_acquire(bucket);
         memento_pm_dir_t* winner = memento_pm_find(head, key);
         if (winner) {
@@ -2738,6 +2744,11 @@ static void* memento_os_alloc_aligned(size_t size, size_t align) {
     memento_os_advise_thp((void*)aligned, size);
     return (void*)aligned;
 #else
+    /* Outside the shared VA reservation every span must have its own
+     * reservation. A batch would let MEM_RELEASE of its first span
+     * invalidate still-live siblings; releasing an interior span fails.
+     * memento_span_create retries with one span on a batch miss. */
+    if (size != MEMENTO_SPAN_SIZE || size > SIZE_MAX - align) return NULL;
     /* Windows cannot trim a mapping: MEM_RELEASE frees an ENTIRE reservation,
      * so the POSIX map-big/unmap-ends trick does not exist here. What we do
      * instead is reserve big, release, and re-reserve the aligned subrange —
@@ -4128,7 +4139,11 @@ static void memento_sized_free_routed(void* ptr) {
                     memento_thread_heap_t* owner = memento_span_of(raw)->owner;
                     MEMENTO_ASAN_UNPOISON(raw, MEMENTO_SIZED_HEADER_SIZE);
                     memento_sized_hdr_t* hdr = (memento_sized_hdr_t*)raw;
-                    if (memento_sized_hdr_ok(hdr, (char*)raw + hdr->back_off)) {
+                    /* Do not form a pointer using an unvalidated offset
+                     * from a damaged header. The page map identifies the slot. */
+                    if (hdr->back_off >= MEMENTO_SIZED_HEADER_SIZE &&
+                        hdr->back_off < bs &&
+                        memento_sized_hdr_ok(hdr, (char*)raw + hdr->back_off)) {
                         total = memento_sized_total(hdr);
                         hdr->magic = 0;
                     }

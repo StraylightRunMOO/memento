@@ -38,6 +38,13 @@ if(UNIX AND NOT EMSCRIPTEN)
     set_tests_properties(span_handoff PROPERTIES TIMEOUT 90)
 endif()
 
+# Force fallback span allocation, then retire one span with live siblings.
+add_executable(test_nova test_nova.c)
+target_include_directories(test_nova PRIVATE ${PROJECT_SOURCE_DIR}/include)
+target_link_libraries(test_nova PRIVATE Threads::Threads)
+add_test(NAME nova COMMAND test_nova)
+set_tests_properties(nova PROPERTIES TIMEOUT 90)
+
 # The MEMENTO_SIZED=1 build mode: thread-heap API carries headers
 add_executable(test_sized_mode test_sized_mode.c)
 target_include_directories(test_sized_mode PRIVATE ${PROJECT_SOURCE_DIR}/include)

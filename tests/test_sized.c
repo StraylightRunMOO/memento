@@ -85,9 +85,17 @@ TEST(free_with_smashed_header) {
     /* Pagemap is the gate: a smashed 16-bit canary must not leak the block. */
     void* p = memento_malloc(64);
     ASSERT_NOT_NULL(p);
-    unsigned char smash[16];
-    memset(smash, 0x5a, 16);
-    memcpy((char*)p - 16, smash, 16);
+    /* Find the slot from the mapping, not by writing before a pointer
+     * whose alloc_size attribute describes only the 64-byte user region. */
+    memento_page_t* pg = memento_pagemap_lookup(p);
+    ASSERT_NOT_NULL(pg);
+    size_t bs = memento_size_class_to_size(pg->sc);
+    ASSERT(bs >= 64u + MEMENTO_SIZED_HEADER_SIZE);
+    unsigned char* payload = (unsigned char*)pg + memento_page_payload_off();
+    size_t off = (size_t)((uintptr_t)p - (uintptr_t)payload);
+    unsigned char* raw = payload + off / bs * bs;
+    ASSERT_EQ(p, raw + MEMENTO_SIZED_HEADER_SIZE);
+    memset(raw, 0x5a, MEMENTO_SIZED_HEADER_SIZE);
     memento_free(p);
     void* q = memento_malloc(64);
     ASSERT_NOT_NULL(q);
