@@ -16,6 +16,12 @@ add_executable(test_thread test_thread.c)
 target_include_directories(test_thread PRIVATE ${PROJECT_SOURCE_DIR}/include)
 target_link_libraries(test_thread PRIVATE Threads::Threads)
 add_test(NAME thread COMMAND test_thread)
+if(MSVC)
+    # Release optimization plus symbols for the crash reporter.
+    target_compile_options(test_thread PRIVATE /Zi)
+    target_link_options(test_thread PRIVATE /DEBUG)
+    target_link_libraries(test_thread PRIVATE dbghelp)
+endif()
 
 add_executable(test_sized test_sized.c)
 target_include_directories(test_sized PRIVATE ${PROJECT_SOURCE_DIR}/include)

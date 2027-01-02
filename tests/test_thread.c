@@ -22,6 +22,42 @@
         #define WIN32_LEAN_AND_MEAN
     #endif
     #include <windows.h>
+    #ifdef _MSC_VER
+    #include <dbghelp.h>
+    /* Retain the crashing source location in otherwise terse Windows CTest
+     * logs. This is test-only and does not recover from access violations. */
+    static LONG WINAPI report_crash(EXCEPTION_POINTERS* ep) {
+        static LONG reporting;
+        if (InterlockedExchange(&reporting, 1) == 0) {
+            DWORD64 addr = (DWORD64)(uintptr_t)ep->ExceptionRecord->ExceptionAddress;
+            HANDLE proc = GetCurrentProcess();
+            union {
+                SYMBOL_INFO symbol;
+                unsigned char storage[sizeof(SYMBOL_INFO) + MAX_SYM_NAME];
+            } sym = {0};
+            IMAGEHLP_LINE64 line = {0};
+            DWORD64 off = 0;
+            DWORD disp = 0;
+            sym.symbol.SizeOfStruct = sizeof(SYMBOL_INFO);
+            sym.symbol.MaxNameLen = MAX_SYM_NAME;
+            line.SizeOfStruct = sizeof(line);
+            fprintf(stderr, "\nWindows exception 0x%08lx at %p\n",
+                    (unsigned long)ep->ExceptionRecord->ExceptionCode,
+                    ep->ExceptionRecord->ExceptionAddress);
+            if (ep->ExceptionRecord->NumberParameters >= 2)
+                fprintf(stderr, "access: %llu address %p\n",
+                        (unsigned long long)ep->ExceptionRecord->ExceptionInformation[0],
+                        (void*)ep->ExceptionRecord->ExceptionInformation[1]);
+            if (SymFromAddr(proc, addr, &off, &sym.symbol))
+                fprintf(stderr, "function: %s+%llu\n",
+                        sym.symbol.Name, (unsigned long long)off);
+            if (SymGetLineFromAddr64(proc, addr, &disp, &line))
+                fprintf(stderr, "%s:%lu\n", line.FileName, (unsigned long)line.LineNumber);
+            fflush(stderr);
+        }
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    #endif
     typedef HANDLE memento_test_thread_t;
     typedef DWORD (WINAPI *memento_test_start_fn)(void*);
 
@@ -623,6 +659,11 @@ TEST(stress_threads) {
  * ============================================================================ */
 
 int main(void) {
+#if defined(_WIN32) && defined(_MSC_VER)
+    SymSetOptions(SYMOPT_LOAD_LINES | SYMOPT_DEFERRED_LOADS);
+    (void)SymInitialize(GetCurrentProcess(), NULL, TRUE);
+    SetUnhandledExceptionFilter(report_crash);
+#endif
     printf("=== Memento Thread Safety Test Suite ===\n\n");
 
     if (!memento_init()) {
